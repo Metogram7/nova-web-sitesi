@@ -16,6 +16,9 @@ from config import (
 )
 from cache import _resp_cache as resp_cache_inst
 from gemini import gemma_cevap_async, gemma_cevap_stream, get_nova_date
+from night_shift import (ns_agent_loop, ns_detect_request, ns_detect_cancel,
+                         ns_create_from_message, ns_cancel_latest,
+                         ns_load, ns_save, ns_set_session, register_routes)
 import templates
 
 app = Quart(__name__)
@@ -28,6 +31,8 @@ session: aiohttp.ClientSession | None = None
 GLOBAL_CACHE = {"history": {}, "last_seen": {}, "api_cache": {}, "tokens": []}
 DIRTY_FLAGS  = {"history": False, "last_seen": False, "api_cache": False, "tokens": False}
 SHARED_CHATS: dict[str, dict] = {}
+
+register_routes(app)
 
 # ============================================================
 # YAŞAM DÖNGÜSÜ
@@ -48,8 +53,15 @@ async def startup():
     )
     await load_data_to_memory()
     await load_shared_chats()
+    ns_set_session(session)
+    await ns_load()
+
+    async def _ns_loop():
+        await ns_agent_loop(session)
+
     app.add_background_task(keep_alive)
     app.add_background_task(background_save_worker)
+    app.add_background_task(_ns_loop)
 
 
 @app.after_serving
@@ -57,6 +69,7 @@ async def cleanup():
     global session
     await save_memory_to_disk(force=True)
     await save_shared_chats()
+    await ns_save()
     if session:
         await session.close()
 
@@ -198,6 +211,20 @@ async def chat():
         if stream or request.headers.get("Accept") == "text/event-stream":
             async def generate():
                 full_resp = ""
+                ns_event = None
+                try:
+                    if ns_detect_cancel(user_msg):
+                        cancelled = await ns_cancel_latest(user_id)
+                        if cancelled:
+                            ns_event = {"type": "night_shift_cancelled", "task": cancelled}
+                    elif ns_detect_request(user_msg):
+                        new_task = await ns_create_from_message(user_id, user_msg, session)
+                        if new_task:
+                            ns_event = {"type": "night_shift_created", "task": new_task}
+                except Exception as e:
+                    print(f"[NS] Chat entegrasyon hatası: {e}")
+                if ns_event:
+                    yield f"data: {json.dumps(ns_event, ensure_ascii=False, default=str)}\n\n"
                 async for chunk in gemma_cevap_stream(user_msg, history, session, user_id, image_b64, custom):
                     if chunk.startswith("__STATUS__:"):
                         yield f"data: {json.dumps({'type': 'status', 'text': chunk[11:]}, ensure_ascii=False)}\n\n"
@@ -213,6 +240,18 @@ async def chat():
 
             return Response(generate(), mimetype="text/event-stream")
 
+        ns_event = None
+        try:
+            if ns_detect_cancel(user_msg):
+                cancelled = await ns_cancel_latest(user_id)
+                if cancelled:
+                    ns_event = {"type": "night_shift_cancelled", "task": cancelled}
+            elif ns_detect_request(user_msg):
+                new_task = await ns_create_from_message(user_id, user_msg, session)
+                if new_task:
+                    ns_event = {"type": "night_shift_created", "task": new_task}
+        except Exception as e:
+            print(f"[NS] Chat entegrasyon hatası: {e}")
         response = await gemma_cevap_async(user_msg, history, session, user_id, image_b64, custom)
 
         if not response or response.startswith("⚠️"):
@@ -227,6 +266,7 @@ async def chat():
             "status": "success",
             "timestamp": datetime.now().isoformat(),
             "model": GEMINI_MODEL_NAME,
+            "night_shift": ns_event,
         }), 200
 
     except Exception as e:

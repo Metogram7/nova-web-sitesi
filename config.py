@@ -14,6 +14,7 @@ LAST_SEEN_FILE    = get_path("last_seen.json")
 CACHE_FILE        = get_path("cache.json")
 TOKENS_FILE       = get_path("tokens.json")
 SHARED_CHATS_FILE = get_path("shared_chats.json")
+NIGHT_SHIFT_FILE  = get_path("night_shift_tasks.json")
 
 # ============================================================
 # API KEY'LER

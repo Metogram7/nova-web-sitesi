@@ -22,6 +22,7 @@ developer_data.json
 last_seen.json
 tokens.json
 shared_chats.json
+night_shift_tasks.json
 *.json.tmp
 users/
 kullanicilar/
