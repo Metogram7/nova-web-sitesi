@@ -69,6 +69,67 @@ DEEPSEEK_MODEL_NAME    = "deepseek-chat"
 DEEPSEEK_REST_URL      = "https://api.deepseek.com/v1/chat/completions"
 
 # ============================================================
+# EK SAGLAYICI (OpenAI uyumlu: OpenRouter, Groq, Cerebras...)
+# ============================================================
+# DeepSeek (bakiye) ve Gemini (kota/anahtar) birlikte duser
+# durumda devreye giren ucretsiz yedek. API anahtari girilmeyen
+# slot tamamen atlanir; kod degisikligi gerekmez.
+#
+# Slot 1 - OpenRouter: https://openrouter.ai/keys
+#   OPENROUTER_API_KEY=sk-or-...
+#   Varsayilan model "openrouter/free": ucretsiz modelleri
+#   otomatik secer, tek tek model adi takip etmek gerekmez.
+# Slot 2 - Groq: https://console.groq.com/keys
+#   GROQ_API_KEY=gsk_...
+# Slot 3 - Herhangi bir OpenAI uyumlu servis
+#   FALLBACK_API_KEY_3 + FALLBACK_BASE_URL_3 + FALLBACK_MODELS_3
+def _env_any(*names, default=""):
+    for name in names:
+        value = os.getenv(name, "").strip()
+        if value:
+            return value
+    return default
+
+
+def _fallback_slot(num, name, key_env, url_env, model_env, default_url, default_models):
+    key = _env_any(key_env, f"FALLBACK_API_KEY_{num}")
+    if not key:
+        return None
+    url = _env_any(url_env, f"FALLBACK_BASE_URL_{num}", default=default_url)
+    models_raw = _env_any(model_env, f"FALLBACK_MODELS_{num}", default=default_models)
+    models = [m.strip() for m in models_raw.split(",") if m.strip()]
+    if not url or not models:
+        return None
+    return {"name": name, "key": key, "url": url, "models": models}
+
+
+FALLBACK_PROVIDERS = [
+    p for p in [
+        _fallback_slot(
+            1, "openrouter",
+            "OPENROUTER_API_KEY", "OPENROUTER_BASE_URL", "OPENROUTER_MODELS",
+            "https://openrouter.ai/api/v1/chat/completions",
+            "openrouter/free",
+        ),
+        _fallback_slot(
+            2, "groq",
+            "GROQ_API_KEY", "GROQ_BASE_URL", "GROQ_MODELS",
+            "https://api.groq.com/openai/v1/chat/completions",
+            "llama-3.3-70b-versatile,llama-3.1-8b-instant",
+        ),
+        _fallback_slot(
+            3, "fallback",
+            "FALLBACK_API_KEY_3", "FALLBACK_BASE_URL_3", "FALLBACK_MODELS_3",
+            "", "",
+        ),
+    ] if p
+]
+
+# Yedek saglayici varsa Gemini denemelerine ayrilan sure kisaltilir;
+# Boylece toplam sure siniri icinde yedege de sans kalir.
+FALLBACK_TIMEOUT_SECS = int(os.getenv("FALLBACK_TIMEOUT_SECS", "20"))
+
+# ============================================================
 # CACHE AYARLARI
 # ============================================================
 RESP_CACHE_TTL   = int(os.getenv("RESP_CACHE_TTL", "600"))

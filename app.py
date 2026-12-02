@@ -16,7 +16,7 @@ from quart_cors import cors
 from config import (
     HISTORY_FILE, LAST_SEEN_FILE, CACHE_FILE, TOKENS_FILE, SHARED_CHATS_FILE,
     GEMINI_API_KEYS, GEMINI_MODEL_NAME, GEMINI_MODELS, DEEPSEEK_API_KEY,
-    PUBLIC_BASE_URL, ADMIN_TOKEN,
+    FALLBACK_PROVIDERS, PUBLIC_BASE_URL, ADMIN_TOKEN,
     MAX_REQUEST_BYTES, SHARE_TTL_DAYS, SHARE_MAX_MESSAGES,
     MAX_HISTORY_MESSAGES, MAX_CHATS_PER_USER,
     FREE_MAX_INPUT_CHARS, PLUS_MAX_INPUT_CHARS,
@@ -357,6 +357,7 @@ async def health():
         "model": GEMINI_MODEL_NAME,
         "model_fallbacks": GEMINI_MODELS[1:],
         "model_last_error": get_last_model_errors(),
+        "fallback_providers": [p["name"] for p in FALLBACK_PROVIDERS],
         "gemini_keys": len(GEMINI_API_KEYS),
         "deepseek": bool(DEEPSEEK_API_KEY),
         "cache": len(resp_cache_inst),

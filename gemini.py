@@ -1,6 +1,5 @@
 import json
 import asyncio
-import random
 from datetime import datetime, timezone, timedelta
 
 import aiohttp
@@ -9,6 +8,7 @@ from config import (
     GEMINI_API_KEYS, GEMINI_MODEL_NAME, GEMINI_MODELS, GEMINI_REST_URL_BASE,
     MODEL_TIMEOUT_SECS, GEN_DEADLINE_SECS, KEY_COOLDOWN_SECS,
     DEEPSEEK_API_KEY, DEEPSEEK_MODEL_NAME, DEEPSEEK_REST_URL,
+    FALLBACK_PROVIDERS, FALLBACK_TIMEOUT_SECS, PUBLIC_BASE_URL,
     FREE_MAX_OUTPUT_TOKENS, PLUS_MAX_OUTPUT_TOKENS,
     FREE_HISTORY_MESSAGES, PLUS_HISTORY_MESSAGES,
     FREE_HISTORY_CHARS, PLUS_HISTORY_CHARS, is_cacheable,
@@ -22,6 +22,10 @@ from scrapers import should_search, fetch_live_data_full
 # KEY ROTATION
 # ============================================================
 _global_model_semaphore = asyncio.Semaphore(8)
+
+# Yedek saglayici tanimliysa Gemini denemelerine ayrilan sure kisaltilir,
+# boylece toplam sure siniri icinde ucretsiz yedege de sans kalir.
+GEMINI_BUDGET_SECS = max(12, GEN_DEADLINE_SECS - (18 if FALLBACK_PROVIDERS else 0))
 
 CURRENT_KEY_INDEX = 0
 KEY_LOCK = asyncio.Lock()
@@ -52,9 +56,10 @@ def mark_key_rate_limited_sync(idx: int):
 
 
 # ============================================================
-# DEEPSEEK HELPERS
+# DEEPSEEK / OPENAI UYUMLU SAGLAYICI HELPERS
 # ============================================================
-def _build_deepseek_payload(contents, sys_prompt, message, live_context, gen_config):
+def _build_openai_messages(contents, sys_prompt):
+    """Gemini 'contents' yapisini OpenAI sohbet mesajlarina cevirir."""
     messages = []
     if sys_prompt:
         messages.append({"role": "system", "content": sys_prompt})
@@ -67,13 +72,129 @@ def _build_deepseek_payload(contents, sys_prompt, message, live_context, gen_con
             content += "\n[Image included]"
         if content:
             messages.append({"role": role, "content": content})
-    return {
-        "model": DEEPSEEK_MODEL_NAME,
+    return messages
+
+
+def _build_openai_payload(messages, gen_config, model, stream=False):
+    payload = {
+        "model": model,
         "messages": messages,
         "temperature": gen_config.get("temperature", 0.6),
         "top_p": gen_config.get("topP", 0.9),
         "max_tokens": gen_config.get("maxOutputTokens", 1500),
     }
+    if stream:
+        payload["stream"] = True
+    return payload
+
+
+def _build_deepseek_payload(contents, sys_prompt, message, live_context, gen_config):
+    return _build_openai_payload(
+        _build_openai_messages(contents, sys_prompt), gen_config, DEEPSEEK_MODEL_NAME,
+    )
+
+
+def _provider_headers(provider):
+    headers = {
+        "Authorization": f"Bearer {provider['key']}",
+        "Content-Type": "application/json",
+    }
+    if provider["name"] == "openrouter":
+        # OpenRouter ucretsiz kota icin bu basliklar onerilir.
+        headers["HTTP-Referer"] = PUBLIC_BASE_URL
+        headers["X-Title"] = "NoVa"
+    return headers
+
+
+async def _try_fallback_providers(sess, contents, sys_prompt, gen_config, timeout, errors):
+    """DeepSeek + Gemini dustuyse ucretsiz OpenAI uyumlu saglayicilari dener."""
+    if not FALLBACK_PROVIDERS:
+        return ""
+    messages = _build_openai_messages(contents, sys_prompt)
+    for provider in FALLBACK_PROVIDERS:
+        for model in provider["models"]:
+            payload = _build_openai_payload(messages, gen_config, model)
+            try:
+                async with _global_model_semaphore:
+                    async with sess.post(
+                        provider["url"], json=payload, headers=_provider_headers(provider),
+                        timeout=aiohttp.ClientTimeout(total=timeout),
+                    ) as resp:
+                        body_text = await resp.text()
+                if resp.status == 200:
+                    data = json.loads(body_text) if body_text else {}
+                    text = _extract_deepseek_text(data)
+                    if text:
+                        print(f"[FALLBACK] {provider['name']}/{model} basarili ({len(text)} chr)")
+                        return text
+                    print(f"[FALLBACK] {provider['name']}/{model} bos yanit")
+                else:
+                    print(f"[FALLBACK] {provider['name']}/{model} HTTP {resp.status}: {body_text[:200]}")
+                errors.append(f"{provider['name']}:{resp.status}")
+            except Exception as e:
+                errors.append(f"{provider['name']}:{type(e).__name__}")
+                print(f"[FALLBACK] {provider['name']}/{model} hata: {e}")
+    return ""
+
+
+async def _stream_fallback_providers(sess, contents, sys_prompt, gen_config, timeout, errors, state):
+    """Ucretsiz OpenAI uyumlu saglayicilardan stream cevap uretir."""
+    if not FALLBACK_PROVIDERS:
+        return
+    messages = _build_openai_messages(contents, sys_prompt)
+    for provider in FALLBACK_PROVIDERS:
+        for model in provider["models"]:
+            payload = _build_openai_payload(messages, gen_config, model, stream=True)
+            try:
+                async with _global_model_semaphore:
+                    async with sess.post(
+                        provider["url"], json=payload, headers=_provider_headers(provider),
+                        timeout=aiohttp.ClientTimeout(total=timeout),
+                    ) as resp:
+                        if resp.status != 200:
+                            body_text = (await resp.text())[:200]
+                            errors.append(f"{provider['name']}:{resp.status}")
+                            print(f"[FALLBACK] {provider['name']}/{model} HTTP {resp.status}: {body_text}")
+                            continue
+
+                        buffer, got, done = "", False, False
+                        async for line_bytes in resp.content:
+                            if done:
+                                break
+                            line = line_bytes.decode("utf-8", errors="replace")
+                            buffer += line
+                            while "\n" in buffer:
+                                current_line, buffer = buffer.split("\n", 1)
+                                current_line = current_line.strip()
+                                if current_line == "data: [DONE]":
+                                    done = True
+                                    break
+                                if not current_line.startswith("data: "):
+                                    continue
+                                raw_json = current_line[6:].strip()
+                                if not raw_json:
+                                    continue
+                                try:
+                                    parsed = json.loads(raw_json)
+                                except Exception:
+                                    continue
+                                txt = _extract_deepseek_stream_text(parsed)
+                                if txt:
+                                    got = True
+                                    state["ok"] = True
+                                    yield txt
+                        if got:
+                            print(f"[FALLBACK] {provider['name']}/{model} stream basarili")
+                            return
+                        errors.append(f"{provider['name']}:empty")
+                        print(f"[FALLBACK] {provider['name']}/{model} bos stream")
+            except asyncio.TimeoutError:
+                errors.append(f"{provider['name']}:timeout")
+                print(f"[FALLBACK] {provider['name']}/{model} zaman asimi")
+            except Exception as e:
+                errors.append(f"{provider['name']}:{type(e).__name__}")
+                print(f"[FALLBACK] {provider['name']}/{model} hata: {e}")
+
 
 def _extract_deepseek_text(data: dict) -> str:
     try:
@@ -297,9 +418,9 @@ async def _generate_with_gemini(sess, payload, sys_prompt, message, live_context
             print(f"[DEEPSEEK] Hata: {e}, Gemini'ye geçiliyor.")
 
     # ---- GEMINI ROTATION ----
-    deadline = asyncio.get_event_loop().time() + GEN_DEADLINE_SECS
+    deadline = asyncio.get_event_loop().time() + GEMINI_BUDGET_SECS
 
-    for model_name in GEMINI_MODELS:
+    for model_name in (GEMINI_MODELS if GEMINI_API_KEYS else []):
         if asyncio.get_event_loop().time() > deadline:
             break
         skipped: set[int] = set()
@@ -368,10 +489,7 @@ async def _generate_with_gemini(sess, payload, sys_prompt, message, live_context
                         elif resp.status in (429, 503):
                             print(f"[!] {model_name} key #{key_idx} HTTP {resp.status} ({payload_name}): {body_text[:300]}")
                             errors.append(f"{model_name}:{resp.status}")
-                            if retry_idx < max_retries - 1:
-                                wait_time = 1.0 * (retry_idx + 1) + random.uniform(0.1, 0.5)
-                                await asyncio.sleep(wait_time)
-                                continue
+                            # Gunluk kota/limit yeniden denemeyle duzelmez; yedege gec.
                             mark_key_rate_limited_sync(key_idx)
                             break
                         elif resp.status == 400:
@@ -397,8 +515,21 @@ async def _generate_with_gemini(sess, payload, sys_prompt, message, live_context
                 return result_text
             skipped.add(key_idx)
 
+    # ---- UCRETSIZ YEDEK SAGLAYICILAR (OpenRouter / Groq / ...) ----
+    fallback_text = await _try_fallback_providers(
+        sess,
+        payload.get("contents", []),
+        sys_prompt,
+        payload.get("generationConfig", {}),
+        FALLBACK_TIMEOUT_SECS,
+        errors,
+    )
+    if fallback_text:
+        _set_last_model_errors([])
+        return fallback_text
+
     _set_last_model_errors(errors)
-    print(f"[MODEL] Tum Gemini denemeleri basarisiz: {sorted(set(errors))}")
+    print(f"[MODEL] Tum model denemeleri basarisiz: {sorted(set(errors))}")
     return ""
 
 
@@ -408,7 +539,7 @@ async def _generate_with_gemini(sess, payload, sys_prompt, message, live_context
 async def _generate_with_gemini_stream(sess, payload, sys_prompt, message, live_context,
                                        deepseek_payload=None, timeout=None):
     timeout = timeout or MODEL_TIMEOUT_SECS
-    if not GEMINI_API_KEYS and not DEEPSEEK_API_KEY:
+    if not GEMINI_API_KEYS and not DEEPSEEK_API_KEY and not FALLBACK_PROVIDERS:
         yield "[!] API anahtari yuklenmemis."
         return
 
@@ -490,9 +621,9 @@ async def _generate_with_gemini_stream(sess, payload, sys_prompt, message, live_
 
     skip_keys = set()
     success = False
-    deadline = asyncio.get_event_loop().time() + GEN_DEADLINE_SECS
+    deadline = asyncio.get_event_loop().time() + GEMINI_BUDGET_SECS
 
-    for model_name in GEMINI_MODELS:
+    for model_name in (GEMINI_MODELS if GEMINI_API_KEYS else []):
         if success:
             break
         for payload_name, p_load in payloads_to_try:
@@ -523,10 +654,10 @@ async def _generate_with_gemini_stream(sess, payload, sys_prompt, message, live_
                                 body_preview = (await resp.text())[:200]
                                 print(f"[WS] {model_name} {resp.status} (key #{key_idx}): {body_preview}")
                                 errors.append(f"{model_name}:{resp.status}")
+                                # Gunluk kota/limit yeniden denemeyle duzelmez; yedege gec.
                                 mark_key_rate_limited_sync(key_idx)
                                 skip_keys.add(key_idx)
-                                await asyncio.sleep(1.2 * (retry_idx + 1))
-                                continue
+                                break
 
                             if resp.status != 200:
                                 body_preview = (await resp.text())[:300]
@@ -569,6 +700,21 @@ async def _generate_with_gemini_stream(sess, payload, sys_prompt, message, live_
                     await asyncio.sleep(0.5)
 
     if not success:
+        # ---- UCRETSIZ YEDEK SAGLAYICILAR (OpenRouter / Groq / ...) ----
+        fb_state = {"ok": False}
+        async for chunk in _stream_fallback_providers(
+            sess,
+            payload.get("contents", []),
+            sys_prompt,
+            payload.get("generationConfig", {}),
+            FALLBACK_TIMEOUT_SECS,
+            errors,
+            fb_state,
+        ):
+            yield chunk
+        success = fb_state["ok"]
+
+    if not success:
         yield _model_failure_message(errors)
     else:
         _set_last_model_errors([])
@@ -579,7 +725,7 @@ async def _generate_with_gemini_stream(sess, payload, sys_prompt, message, live_
 # ============================================================
 async def gemma_cevap_async(message, conversation, sess, user_name=None, image_data=None,
                             custom_prompt="", is_plus=False):
-    if not GEMINI_API_KEYS and not DEEPSEEK_API_KEY:
+    if not GEMINI_API_KEYS and not DEEPSEEK_API_KEY and not FALLBACK_PROVIDERS:
         return "[!] API anahtari eksik."
 
     cache_key = None
@@ -656,7 +802,7 @@ async def gemma_cevap_async(message, conversation, sess, user_name=None, image_d
 # ============================================================
 async def gemma_cevap_stream(message, conversation, sess, user_name=None, image_data=None,
                              custom_prompt="", is_plus=False):
-    if not GEMINI_API_KEYS and not DEEPSEEK_API_KEY:
+    if not GEMINI_API_KEYS and not DEEPSEEK_API_KEY and not FALLBACK_PROVIDERS:
         yield "[!] API anahtarı eksik."
         return
 

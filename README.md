@@ -147,5 +147,7 @@ Bu dosyalar `.gitignore` içindedir. Yedeklerken bunları dahil edin.
   yönetilir.
 - PDF raporu istemci tarafında (`night_shift_service.dart`) üretilir; backend
   yalnızca rapor metnini döner.
-- Sohbet yanıtları DeepSeek → Gemini sırasıyla denenir; cache isabetinde API
-  çağrısı yapılmaz.
+- Sohbet yanıtları sırasıyla **DeepSeek → Gemini → ücretsiz yedek sağlayıcı**
+  (OpenRouter/Groq; `.env.example`'da `OPENROUTER_API_KEY` / `GROQ_API_KEY`)
+  denenir; cache isabetinde API çağrısı yapılmaz. Tüm sağlayıcılar düşerse
+  `/api/health` içindeki `model_last_error` alanı sebebi gösterir.
