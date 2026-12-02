@@ -2,7 +2,7 @@ import json
 import re
 
 from config import APIFOOTBALL_KEY
-from utils import clean_html, safe_get, rand_headers
+from utils import clean_html, safe_get, safe_get_bytes, rand_headers
 
 
 # Mackolik sayfasi JS ile degil, SSR ile geliyor:
@@ -64,7 +64,7 @@ async def _fetch_mackolik(sess) -> str:
     status, html = await safe_get(
         sess, MACKOLIK_STANDINGS_URL,
         headers=rand_headers({"Referer": "https://www.mackolik.com/", "Accept": "text/html"}),
-        timeout=20,
+        timeout=10,
     )
     if status != 200 or not html:
         return ""
@@ -138,6 +138,83 @@ async def scrape_mackolik(query, sess):
                 if team in _norm(row):
                     results.append({"snippet": row, "src": "mackolik_table"})
                     break
+    return results
+
+
+# ------------------------------------------------------------
+# SPORX PUAN DURUMU (hizli + tum buyuk ligler, ~280KB SSR sayfa)
+# Mackolik sayfasi 3.3MB ve bazen datacenter IP'lerden bloklanabiliyor;
+# puan durumu icin sporx birincil kaynak.
+# ------------------------------------------------------------
+SPORX_LEAGUES = [
+    (("premier lig", "premier league", "ingiltere"), "ingiltere-premier-lig", "Premier Lig"),
+    (("la liga", "ispanya"), "ispanya-la-liga", "La Liga"),
+    (("serie a", "italya"), "italya-serie-a", "Serie A"),
+    (("bundesliga", "almanya"), "almanya-bundesliga", "Bundesliga"),
+    (("ligue 1", "fransa"), "fransa-ligue-1", "Ligue 1"),
+    (("şampiyonlar ligi", "sampiyonlar ligi", "şampiyonlar"), "sampiyonlar-ligi", "Şampiyonlar Ligi"),
+    (("süper lig", "super lig", "türkiye", "turkiye"), "turkiye-super-lig", "Süper Lig"),
+]
+DEFAULT_LEAGUE = ("turkiye-super-lig", "Süper Lig")
+
+_SPORX_BODY_RE = re.compile(r'<tbody id="genel"[^>]*>(.*?)</tbody>', re.S)
+_SPORX_ROW_RE = re.compile(r"<tr[^>]*>(.*?)</tr>", re.S)
+_SPORX_TEAM_RE = re.compile(r'class="td-team"[^>]*>.*?<a[^>]*>(.*?)</a>', re.S)
+
+
+def detect_league(query: str) -> tuple[str, str]:
+    """(sporx slug, okunabilir lig adi)"""
+    n = _norm(query)
+    for keys, slug, label in SPORX_LEAGUES:
+        if any(_norm(k) in n for k in keys):
+            return slug, label
+    return DEFAULT_LEAGUE
+
+
+def _parse_sporx_table(html: str) -> list[str]:
+    body = _SPORX_BODY_RE.search(html)
+    if not body:
+        return []
+    rows = []
+    for row in _SPORX_ROW_RE.findall(body.group(1)):
+        team_m = _SPORX_TEAM_RE.search(row)
+        if not team_m:
+            continue
+        cells = [clean_html(c) for c in _TD_RE.findall(row)]
+        values = [c for c in cells if re.fullmatch(r"-?\d+", c)]
+        if len(values) < 9:
+            continue
+        rank, o, g, b, m, a, y, av, p = values[:9]
+        rows.append(
+            f"{rank}. {clean_html(team_m.group(1))} | O:{o} G:{g} B:{b} M:{m} A:{a} Y:{y} Av:{av} P:{p}"
+        )
+    return rows
+
+
+async def scrape_sporx_table(query, sess):
+    if not _wants_table(query):
+        return []
+    slug, label = detect_league(query)
+    status, raw = await safe_get_bytes(
+        sess, f"https://www.sporx.com/{slug}-puan-durumu",
+        headers=rand_headers({"Accept": "text/html"}), timeout=12,
+    )
+    if status != 200 or not raw:
+        return []
+    html = raw.decode("iso-8859-9", "replace")
+    rows = _parse_sporx_table(html)
+    if not rows:
+        return []
+    results = [
+        {"snippet": f"{label} puan durumu: {row}", "src": "sporx_table"}
+        for row in rows[:6]
+    ]
+    team = _find_team(query)
+    if team:
+        for row in rows:
+            if team in _norm(row):
+                results.append({"snippet": f"{label} puan durumu: {row}", "src": "sporx_table"})
+                break
     return results
 
 

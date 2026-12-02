@@ -16,6 +16,7 @@ SCRAPER_REGISTRY = {
     "yahoo": finance.scrape_yahoo_finance,
     "bist": finance.scrape_bist,
     "turkish_news": news.scrape_turkish_news_sites,
+    "sporx": sports.scrape_sporx_table,
     "mackolik": sports.scrape_mackolik,
     "flashscore": sports.scrape_flashscore,
     "weather": weather.scrape_weather,
@@ -50,12 +51,35 @@ async def run_scrapers(query, names, sess):
 SOURCE_PRIORITY = [
     "system_clock", "exchangerate_api", "frankfurter", "tcmb", "alpha_vantage", "bigpara",
     "coingecko", "yahoo_finance", "yahoo_bist",
-    "mackolik_match", "mackolik_live", "mackolik_table", "flashscore", "apifootball",
-    "kandilli", "weather", "prayer",
+    "sporx_table", "mackolik_match", "mackolik_live", "mackolik_table", "flashscore", "apifootball",
+    "open_meteo", "open_meteo_daily", "aladhan_api", "kandilli", "weather", "prayer",
     "gnews", "rss_news", "turkish_news", "newsapi",
     "ddg_instant", "ddg_abstract", "ddg_topic", "wikipedia_tr", "ddg_html", "bing",
 ]
 _PRIORITY_RANK = {name: i for i, name in enumerate(SOURCE_PRIORITY)}
+
+# Bu kaynaklar "dogrulanmis tek bir sayi/bilgi" dondurur.
+STRUCTURED_SOURCES = {
+    "system_clock", "exchangerate_api", "frankfurter", "tcmb", "alpha_vantage", "bigpara",
+    "coingecko", "yahoo_finance", "yahoo_bist",
+    "sporx_table", "mackolik_match", "mackolik_live", "mackolik_table", "flashscore",
+    "apifootball", "open_meteo", "open_meteo_daily", "aladhan_api", "kandilli", "weather", "prayer",
+}
+
+# Kullanici bu tur sorularda kesin veri bekler; arama motoru SEO metinleriyle
+# cevap verilirse model uydurmaya basliyor.
+_EXACT_DATA_RE = re.compile(
+    r"(puan\s*durumu|puan\s*tablosu|siralama|sıralama|skor|mac\s*sonuc|maç\s*sonuç|"
+    r"kim\s*kazandi|kim\s*kazandı|bitti\s*mi|kac\s*tl|kaç\s*tl|ne\s*kadar|kur|fiyat|"
+    r"borsa|hisse|hava\s*durumu|kac\s*derece|kaç\s*derece|saat\s*kac|saat\s*kaç|"
+    r"kac\s*dolar|kaç\s*dolar|dolar|euro|bitcoin|btc)",
+    re.IGNORECASE | re.UNICODE,
+)
+
+
+def needs_exact_data(query: str) -> bool:
+    return bool(_EXACT_DATA_RE.search(query or ""))
+
 
 
 def _fallback_raw(items, max_chars=1500):
@@ -113,6 +137,9 @@ async def fetch_live_data_full(query, sess):
     print(f"[DATA] {len(unique)} benzersiz sonuc")
     if not unique:
         return ""
+    if needs_exact_data(query) and not any(r.get("src") in STRUCTURED_SOURCES for r in unique):
+        print("[!] Kesin veri istendi ama yapisal kaynak donmedi; uydurma engellendi.")
+        return ""
     summary = _fallback_raw(unique)
     if summary:
         cache_set(query, summary)
@@ -134,14 +161,30 @@ def _optimize_query(original, msg):
     today = datetime.now(timezone(timedelta(hours=3))).strftime("%d.%m.%Y")
     teams = ["fenerbahçe", "galatasaray", "beşiktaş", "trabzonspor", "başakşehir",
              "sivasspor", "konyaspor", "antalyaspor", "alanyaspor"]
+
+    # 1) Puan durumu / siralamasi -> ligi KORUYARAK ara.
+    #    (Eskiden her "puan durumu" sorgusu "super lig"e cevrilip
+    #     "premier lig puan durumu" sorusuna yanlis veri veriyordu.)
+    if re.search(r"(puan\s*durumu|puan\s*tablosu|s[iı]ralama|sıra\s*durumu|lider)", msg):
+        _, league_label = sports.detect_league(msg)
+        return f"{league_label} puan durumu {today}"
+
+    # 2) Kripto, dovizden ONCE kontrol edilmeli.
+    #    "bitcoin kac dolar?" sorusu "dolar TL kuru"na cevriliyordu.
+    if re.search(r"(bitcoin|btc|ethereum|eth|kripto|bnb|solana|dogecoin|xrp|cardano|coin)", msg):
+        return f"{original} güncel fiyat USD TRY {today}"
+
+    # 3) Doviz / emtia
+    if re.search(r"(altın|gram\s*altın|çeyrek)", msg):     return f"gram altın fiyatı {today}"
+    if re.search(r"(dolar|usd)", msg):                     return f"dolar TL kuru anlık {today}"
+    if re.search(r"(euro|eur)", msg):                      return f"euro TL kuru anlık {today}"
+    if re.search(r"(sterlin|gbp)", msg):                   return f"sterlin TL kuru anlık {today}"
+
+    # 4) Takim / mac
     for team in teams:
         if team in msg:
             return f"{team} son maç sonucu {today}"
-    if re.search(r"(puan\s*durumu|puan\s*tablosu)", msg): return f"süper lig puan durumu {today}"
-    if re.search(r"(dolar|usd)", msg):                    return f"dolar TL kuru anlık {today}"
-    if re.search(r"(euro|eur)", msg):                     return f"euro TL kuru anlık {today}"
-    if re.search(r"(altın|gram\s*altın)", msg):           return f"gram altın fiyatı {today}"
-    if re.search(r"(bitcoin|btc)", msg):                  return "bitcoin fiyatı usd try bugün"
-    if "saat kaç" in msg:                                 return "türkiye saat"
-    if re.search(r"(son\s*dakika|haber)", msg):           return f"{original} {today}"
+
+    if "saat kaç" in msg:                                  return "türkiye saat"
+    if re.search(r"(son\s*dakika|haber)", msg):            return f"{original} {today}"
     return original

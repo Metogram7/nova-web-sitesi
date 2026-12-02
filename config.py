@@ -50,7 +50,7 @@ GEMINI_REST_URL_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 MODEL_TIMEOUT_SECS   = 18
 GEN_DEADLINE_SECS    = int(os.getenv("GEN_DEADLINE_SECS", "45"))
 REPORT_TIMEOUT_SECS  = int(os.getenv("REPORT_TIMEOUT_SECS", "60"))
-LIVE_DATA_TIMEOUT_SECS = 8
+LIVE_DATA_TIMEOUT_SECS = 12
 KEY_COOLDOWN_SECS    = 60
 
 # ============================================================
@@ -159,7 +159,7 @@ SCRAPER_RULES = [
     (r"(iftar|sahur|namaz\s*vakti|ezan|imsak|akşam\s*ezanı)", ["prayer"]),
     (r"saat\s*kaç", ["clock"]),
     (r"(deprem|sarsıntı|kandilli|richter|kaç\s*şiddet)", ["earthquake", "gnews"]),
-    (r"(puan\s*durumu|puan\s*tablosu|süper\s*lig\s*(sıra|puan|lider|kaçıncı))", ["mackolik", "flashscore", "ddg_html"]),
+    (r"(puan\s*durumu|puan\s*tablosu|süper\s*lig\s*(sıra|puan|lider|kaçıncı))", ["sporx", "ddg_html"]),
     (r"(fenerbahçe|galatasaray|beşiktaş|trabzonspor|başakşehir|sivasspor|konyaspor|alanyaspor|kasımpaşa|antalyaspor)", ["flashscore", "mackolik", "gnews", "apifootball"]),
     (r"(maç\s*sonuç|skor\s*kaç|kim\s*kazandı|bitti\s*mi|gol\s*attı|transfer\s*haberi)", ["flashscore", "mackolik", "gnews", "apifootball"]),
     (r"(son\s*dakika|breaking|acil\s*haber|flaş)", ["rss_news", "gnews", "newsapi"]),
