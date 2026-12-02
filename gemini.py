@@ -128,10 +128,10 @@ def _model_failure_message(errors: list[str]) -> str:
     _set_last_model_errors(errors)
     codes = {e.rsplit(":", 1)[-1] for e in errors}
     print(f"[MODEL] Tum model denemeleri basarisiz: {sorted(codes)}")
-    if "429" in codes or "503" in codes:
-        return "[!] Günlük model kotası doldu görünüyor. Biraz sonra tekrar dener misin?"
     if "402" in codes:
         return "[!] Model bakiyesi bitmiş görünüyor. Biraz sonra tekrar dener misin?"
+    if "429" in codes or "503" in codes:
+        return "[!] Günlük model kotası doldu görünüyor. Biraz sonra tekrar dener misin?"
     if "401" in codes or "403" in codes:
         return "[!] API anahtarı geçersiz görünüyor. Biraz sonra tekrar dener misin?"
     if codes and codes <= {"400"}:
