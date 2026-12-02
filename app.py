@@ -15,7 +15,7 @@ from quart_cors import cors
 
 from config import (
     HISTORY_FILE, LAST_SEEN_FILE, CACHE_FILE, TOKENS_FILE, SHARED_CHATS_FILE,
-    GEMINI_API_KEYS, GEMINI_MODEL_NAME, DEEPSEEK_API_KEY,
+    GEMINI_API_KEYS, GEMINI_MODEL_NAME, GEMINI_MODELS, DEEPSEEK_API_KEY,
     PUBLIC_BASE_URL, ADMIN_TOKEN,
     MAX_REQUEST_BYTES, SHARE_TTL_DAYS, SHARE_MAX_MESSAGES,
     MAX_HISTORY_MESSAGES, MAX_CHATS_PER_USER,
@@ -26,7 +26,8 @@ from config import (
     FREE_DAILY_LIMIT, PLUS_DAILY_LIMIT, GLOBAL_DAILY_REQUESTS,
 )
 from cache import _resp_cache as resp_cache_inst
-from gemini import gemma_cevap_async, gemma_cevap_stream, get_nova_date
+from gemini import (gemma_cevap_async, gemma_cevap_stream, get_nova_date,
+                    get_last_model_errors)
 from night_shift import (ns_agent_loop, ns_detect_request, ns_detect_cancel,
                          ns_create_from_message, ns_cancel_latest, ns_active_count,
                          ns_load, ns_save, ns_set_session, register_routes)
@@ -354,6 +355,8 @@ async def health():
         "service": "nova-backend",
         "uptime_secs": int(time.time() - STARTED_AT),
         "model": GEMINI_MODEL_NAME,
+        "model_fallbacks": GEMINI_MODELS[1:],
+        "model_last_error": get_last_model_errors(),
         "gemini_keys": len(GEMINI_API_KEYS),
         "deepseek": bool(DEEPSEEK_API_KEY),
         "cache": len(resp_cache_inst),

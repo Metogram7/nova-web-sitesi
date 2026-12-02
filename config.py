@@ -45,7 +45,16 @@ APIFOOTBALL_KEY      = os.getenv("APIFOOTBALL_KEY", "").strip()
 # ============================================================
 # GEMINI AYARLARI
 # ============================================================
-GEMINI_MODEL_NAME    = "gemini-2.5-flash-lite"
+GEMINI_MODEL_NAME    = os.getenv("GEMINI_MODEL_NAME", "gemini-2.5-flash-lite")
+# Kotasi biten/deprecated modele takilip kalmamak icin sirayla denenen modeller.
+GEMINI_MODEL_FALLBACKS = [
+    m.strip() for m in os.getenv(
+        "GEMINI_MODEL_FALLBACKS", "gemini-2.5-flash,gemini-2.0-flash"
+    ).split(",") if m.strip()
+]
+GEMINI_MODELS = [GEMINI_MODEL_NAME] + [
+    m for m in GEMINI_MODEL_FALLBACKS if m != GEMINI_MODEL_NAME
+]
 GEMINI_REST_URL_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 MODEL_TIMEOUT_SECS   = 18
 GEN_DEADLINE_SECS    = int(os.getenv("GEN_DEADLINE_SECS", "45"))

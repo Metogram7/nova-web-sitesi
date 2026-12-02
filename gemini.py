@@ -6,7 +6,7 @@ from datetime import datetime, timezone, timedelta
 import aiohttp
 
 from config import (
-    GEMINI_API_KEYS, GEMINI_MODEL_NAME, GEMINI_REST_URL_BASE,
+    GEMINI_API_KEYS, GEMINI_MODEL_NAME, GEMINI_MODELS, GEMINI_REST_URL_BASE,
     MODEL_TIMEOUT_SECS, GEN_DEADLINE_SECS, KEY_COOLDOWN_SECS,
     DEEPSEEK_API_KEY, DEEPSEEK_MODEL_NAME, DEEPSEEK_REST_URL,
     FREE_MAX_OUTPUT_TOKENS, PLUS_MAX_OUTPUT_TOKENS,
@@ -107,6 +107,40 @@ def _extract_gemini_text(data: dict) -> str:
         return "\n".join(t for t in texts if t).strip()
     except Exception:
         return ""
+
+
+# ============================================================
+# MODEL HATA TAKIBI
+# ============================================================
+LAST_MODEL_ERRORS: list[str] = []
+
+
+def _set_last_model_errors(errors: list[str]):
+    global LAST_MODEL_ERRORS
+    LAST_MODEL_ERRORS = sorted(set(errors))[:8]
+
+
+def get_last_model_errors() -> list[str]:
+    return list(LAST_MODEL_ERRORS)
+
+
+def _model_failure_message(errors: list[str]) -> str:
+    _set_last_model_errors(errors)
+    codes = {e.rsplit(":", 1)[-1] for e in errors}
+    print(f"[MODEL] Tum model denemeleri basarisiz: {sorted(codes)}")
+    if "429" in codes or "503" in codes:
+        return "[!] Günlük model kotası doldu görünüyor. Biraz sonra tekrar dener misin?"
+    if "402" in codes:
+        return "[!] Model bakiyesi bitmiş görünüyor. Biraz sonra tekrar dener misin?"
+    if "401" in codes or "403" in codes:
+        return "[!] API anahtarı geçersiz görünüyor. Biraz sonra tekrar dener misin?"
+    if codes and codes <= {"400"}:
+        return "[!] API isteği reddedildi (400). Biraz sonra tekrar dener misin?"
+    if codes and codes <= {"404"}:
+        return "[!] Model bulunamadı (404). Biraz sonra tekrar dener misin?"
+    if codes and codes <= {"timeout", "TimeoutError", "ServerTimeoutError"}:
+        return "[!] Model zaman aşımına uğradı. Tekrar dener misin?"
+    return "[!] Şu an yanıt üretemedim. Biraz sonra tekrar dener misin?"
 
 
 def _build_live_fallback(message: str, live_summary: str) -> str:
@@ -233,6 +267,7 @@ def _normalize_contents(contents):
 async def _generate_with_gemini(sess, payload, sys_prompt, message, live_context,
                                 deepseek_payload=None, timeout=None):
     timeout = timeout or MODEL_TIMEOUT_SECS
+    errors: list[str] = []
     # ---- DEEPSEEK (once dene) ----
     if DEEPSEEK_API_KEY and deepseek_payload is not None:
         try:
@@ -252,106 +287,118 @@ async def _generate_with_gemini(sess, payload, sys_prompt, message, live_context
                     return result
                 print("[DEEPSEEK] Bos yanit")
             elif resp.status in (429, 503):
+                errors.append(f"deepseek:{resp.status}")
                 print(f"[DEEPSEEK] HTTP {resp.status}, Gemini'ye geçiliyor.")
             else:
+                errors.append(f"deepseek:{resp.status}")
                 print(f"[DEEPSEEK] HTTP {resp.status}: {body_text[:300]}, Gemini'ye geçiliyor.")
         except Exception as e:
+            errors.append(f"deepseek:{type(e).__name__}")
             print(f"[DEEPSEEK] Hata: {e}, Gemini'ye geçiliyor.")
 
     # ---- GEMINI ROTATION ----
-    skipped: set[int] = set()
     deadline = asyncio.get_event_loop().time() + GEN_DEADLINE_SECS
-    for attempt in range(len(GEMINI_API_KEYS) + 1):
+
+    for model_name in GEMINI_MODELS:
         if asyncio.get_event_loop().time() > deadline:
-            print("[GEMINI] Genel sure siniri asildi (non-stream), deneme kesiliyor.")
             break
-        key, key_idx = await get_next_gemini_key(skip_indices=skipped)
-        if key is None:
-            break
-        print(f"[KEY] Key #{key_idx} (attempt {attempt+1})")
+        skipped: set[int] = set()
+        for attempt in range(len(GEMINI_API_KEYS) + 1):
+            if asyncio.get_event_loop().time() > deadline:
+                print("[GEMINI] Genel sure siniri asildi (non-stream), deneme kesiliyor.")
+                break
+            key, key_idx = await get_next_gemini_key(skip_indices=skipped)
+            if key is None:
+                break
+            print(f"[KEY] {model_name} key #{key_idx} (attempt {attempt+1})")
 
-        payloads_to_try = [("standard", payload)]
-        if "tools" in payload:
-            payload_nt = {k: v for k, v in payload.items() if k != "tools"}
-            payloads_to_try.append(("no_tools", payload_nt))
-        else:
-            payload_nt = payload
+            payloads_to_try = [("standard", payload)]
+            if "tools" in payload:
+                payload_nt = {k: v for k, v in payload.items() if k != "tools"}
+                payloads_to_try.append(("no_tools", payload_nt))
+            else:
+                payload_nt = payload
 
-        p_legacy = payload_nt.copy()
-        if "systemInstruction" in p_legacy:
-            del p_legacy["systemInstruction"]
-            legacy_msg = f"{sys_prompt}\n\nYukarıdaki talimatlara göre cevapla:\n{message}"
-            contents_copy = []
-            for c in p_legacy.get("contents", []):
-                contents_copy.append({
-                    "role": c["role"],
-                    "parts": [p.copy() for p in c["parts"]]
-                })
-            if contents_copy and contents_copy[-1]["role"] == "user":
-                contents_copy[-1]["parts"][0]["text"] = f"{legacy_msg}{live_context}"
-            p_legacy["contents"] = contents_copy
-            payloads_to_try.append(("legacy", p_legacy))
+            p_legacy = payload_nt.copy()
+            if "systemInstruction" in p_legacy:
+                del p_legacy["systemInstruction"]
+                legacy_msg = f"{sys_prompt}\n\nYukarıdaki talimatlara göre cevapla:\n{message}"
+                contents_copy = []
+                for c in p_legacy.get("contents", []):
+                    contents_copy.append({
+                        "role": c["role"],
+                        "parts": [p.copy() for p in c["parts"]]
+                    })
+                if contents_copy and contents_copy[-1]["role"] == "user":
+                    contents_copy[-1]["parts"][0]["text"] = f"{legacy_msg}{live_context}"
+                p_legacy["contents"] = contents_copy
+                payloads_to_try.append(("legacy", p_legacy))
 
-        success = False
-        result_text = ""
-        for payload_name, p_load in payloads_to_try:
-            max_retries = 2
-            for retry_idx in range(max_retries):
-                if asyncio.get_event_loop().time() > deadline:
-                    print("[GEMINI] Genel sure siniri asildi (non-stream).")
-                    break
-                try:
-                    url = f"{GEMINI_REST_URL_BASE}/{GEMINI_MODEL_NAME}:generateContent?key={key}"
-                    async with _global_model_semaphore:
-                        async with sess.post(
-                            url,
-                            json=p_load,
-                            timeout=aiohttp.ClientTimeout(total=timeout),
-                        ) as resp:
-                            body_text = await resp.text()
-
-                    try:
-                        data = json.loads(body_text)
-                    except Exception:
-                        data = {}
-
-                    if resp.status == 200:
-                        result = _extract_gemini_text(data)
-                        if result:
-                            result_text = result
-                            success = True
-                            break
-                        print(f"[!] Key #{key_idx} bos yanit dondurdu ({payload_name})")
+            success = False
+            result_text = ""
+            for payload_name, p_load in payloads_to_try:
+                max_retries = 2
+                for retry_idx in range(max_retries):
+                    if asyncio.get_event_loop().time() > deadline:
+                        print("[GEMINI] Genel sure siniri asildi (non-stream).")
                         break
-                    elif resp.status in (429, 503):
-                        print(f"[!] Key #{key_idx} HTTP {resp.status} ({payload_name}) - Deneme {retry_idx+1}/{max_retries}: {body_text[:400]}")
-                        if retry_idx < max_retries - 1:
-                            wait_time = 1.0 * (retry_idx + 1) + random.uniform(0.1, 0.5)
-                            print(f"[!] Hata alindi, {wait_time:.2f} saniye sonra tekrar deneniyor...")
-                            await asyncio.sleep(wait_time)
-                            continue
-                        else:
+                    try:
+                        url = f"{GEMINI_REST_URL_BASE}/{model_name}:generateContent?key={key}"
+                        async with _global_model_semaphore:
+                            async with sess.post(
+                                url,
+                                json=p_load,
+                                timeout=aiohttp.ClientTimeout(total=timeout),
+                            ) as resp:
+                                body_text = await resp.text()
+
+                        try:
+                            data = json.loads(body_text)
+                        except Exception:
+                            data = {}
+
+                        if resp.status == 200:
+                            result = _extract_gemini_text(data)
+                            if result:
+                                result_text = result
+                                success = True
+                                break
+                            print(f"[!] {model_name} key #{key_idx} bos yanit ({payload_name})")
+                            break
+                        elif resp.status in (429, 503):
+                            print(f"[!] {model_name} key #{key_idx} HTTP {resp.status} ({payload_name}): {body_text[:300]}")
+                            errors.append(f"{model_name}:{resp.status}")
+                            if retry_idx < max_retries - 1:
+                                wait_time = 1.0 * (retry_idx + 1) + random.uniform(0.1, 0.5)
+                                await asyncio.sleep(wait_time)
+                                continue
                             mark_key_rate_limited_sync(key_idx)
                             break
-                    elif resp.status == 400:
-                        print(f"[!] Key #{key_idx} 400 ({payload_name}): {body_text[:400]}, fallback payload deneniyor...")
+                        elif resp.status == 400:
+                            print(f"[!] {model_name} key #{key_idx} 400 ({payload_name}): {body_text[:300]}")
+                            errors.append(f"{model_name}:400")
+                            break
+                        else:
+                            print(f"[!] {model_name} key #{key_idx} HTTP {resp.status} ({payload_name}): {body_text[:300]}")
+                            errors.append(f"{model_name}:{resp.status}")
+                            break
+                    except Exception as e:
+                        print(f"[!] {model_name} key #{key_idx} ({payload_name}) hata: {e}")
+                        errors.append(f"{model_name}:{type(e).__name__}")
+                        if retry_idx < max_retries - 1:
+                            await asyncio.sleep(1.0 * (retry_idx + 1))
+                            continue
                         break
-                    else:
-                        print(f"[!] Key #{key_idx} HTTP {resp.status} ({payload_name}): {body_text[:400]}")
-                        break
-                except Exception as e:
-                    print(f"[!] Key #{key_idx} ({payload_name}) hata: {e}")
-                    if retry_idx < max_retries - 1:
-                        wait_time = 1.0 * (retry_idx + 1)
-                        await asyncio.sleep(wait_time)
-                        continue
+                if success:
                     break
-            if success:
-                break
 
-        if success:
-            return result_text
-        skipped.add(key_idx)
+            if success:
+                _set_last_model_errors([])
+                return result_text
+            skipped.add(key_idx)
+
+    _set_last_model_errors(errors)
+    print(f"[MODEL] Tum Gemini denemeleri basarisiz: {sorted(set(errors))}")
     return ""
 
 
@@ -367,6 +414,7 @@ async def _generate_with_gemini_stream(sess, payload, sys_prompt, message, live_
 
     # ---- DEEPSEEK STREAM (once dene, en ucuz) ----
     ds_yielded = False
+    errors: list[str] = []
     if DEEPSEEK_API_KEY and deepseek_payload is not None:
         ds_payload = {**deepseek_payload, "stream": True}
         try:
@@ -406,10 +454,13 @@ async def _generate_with_gemini_stream(sess, payload, sys_prompt, message, live_
                             return
                         print("[DEEPSEEK] Bos stream, Gemini'ye geçiliyor.")
                     elif resp.status in (429, 503):
+                        errors.append(f"deepseek:{resp.status}")
                         print(f"[DEEPSEEK] Stream HTTP {resp.status}, Gemini'ye geçiliyor.")
                     else:
+                        errors.append(f"deepseek:{resp.status}")
                         print(f"[DEEPSEEK] Stream HTTP {resp.status}, Gemini'ye geçiliyor.")
         except Exception as e:
+            errors.append(f"deepseek:{type(e).__name__}")
             print(f"[DEEPSEEK] Stream hata: {e}, Gemini'ye geçiliyor.")
             # Yarım kalan cevabın üzerine ikinci cevap eklenmesin.
             if ds_yielded:
@@ -441,75 +492,86 @@ async def _generate_with_gemini_stream(sess, payload, sys_prompt, message, live_
     success = False
     deadline = asyncio.get_event_loop().time() + GEN_DEADLINE_SECS
 
-    for payload_name, p_load in payloads_to_try:
+    for model_name in GEMINI_MODELS:
         if success:
             break
-        if asyncio.get_event_loop().time() > deadline:
-            print("[GEMINI] Genel sure siniri asildi (stream), deneme kesiliyor.")
-            break
-
-        max_retries = 2
-        for retry_idx in range(max_retries):
+        for payload_name, p_load in payloads_to_try:
+            if success:
+                break
             if asyncio.get_event_loop().time() > deadline:
-                print("[GEMINI] Genel sure siniri asildi (stream).")
-                break
-            key, key_idx = await get_next_gemini_key(skip_indices=skip_keys)
-            if not key:
-                print("[GEMINI] Denenebilecek aktif API key kalmadi.")
+                print("[GEMINI] Genel sure siniri asildi (stream), deneme kesiliyor.")
                 break
 
-            try:
-                url = f"{GEMINI_REST_URL_BASE}/{GEMINI_MODEL_NAME}:streamGenerateContent?key={key}&alt=sse"
-                async with _global_model_semaphore:
-                    async with sess.post(
-                        url, json=p_load, timeout=aiohttp.ClientTimeout(total=timeout),
-                    ) as resp:
+            max_retries = 2
+            for retry_idx in range(max_retries):
+                if asyncio.get_event_loop().time() > deadline:
+                    print("[GEMINI] Genel sure siniri asildi (stream).")
+                    break
+                key, key_idx = await get_next_gemini_key(skip_indices=skip_keys)
+                if not key:
+                    print("[GEMINI] Denenebilecek aktif API key kalmadi.")
+                    break
 
-                        if resp.status in (429, 503):
-                            print(f"[WS] Sürüm {GEMINI_MODEL_NAME} yoğunluk bildirdi ({resp.status}). Key #{key_idx} nadasa alınıyor.")
-                            mark_key_rate_limited_sync(key_idx)
-                            skip_keys.add(key_idx)
-                            await asyncio.sleep(1.5 * (retry_idx + 1))
-                            continue
+                try:
+                    url = f"{GEMINI_REST_URL_BASE}/{model_name}:streamGenerateContent?key={key}&alt=sse"
+                    async with _global_model_semaphore:
+                        async with sess.post(
+                            url, json=p_load, timeout=aiohttp.ClientTimeout(total=timeout),
+                        ) as resp:
 
-                        if resp.status != 200:
-                            print(f"[GEMINI] HTTP Hata Kodu: {resp.status} ({payload_name}). Başka anahtar denenecek.")
-                            skip_keys.add(key_idx)
-                            await asyncio.sleep(1)
-                            continue
+                            if resp.status in (429, 503):
+                                body_preview = (await resp.text())[:200]
+                                print(f"[WS] {model_name} {resp.status} (key #{key_idx}): {body_preview}")
+                                errors.append(f"{model_name}:{resp.status}")
+                                mark_key_rate_limited_sync(key_idx)
+                                skip_keys.add(key_idx)
+                                await asyncio.sleep(1.2 * (retry_idx + 1))
+                                continue
 
-                        success = True
-                        buffer = ""
-                        async for line_bytes in resp.content:
-                            line = line_bytes.decode('utf-8', errors='replace')
-                            buffer += line
-                            while "\n" in buffer:
-                                current_line, buffer = buffer.split("\n", 1)
-                                current_line = current_line.strip()
-                                if not current_line.startswith("data:"):
-                                    continue
-                                raw_json = current_line[5:].strip()
-                                if not raw_json:
-                                    continue
-                                try:
-                                    parsed = json.loads(raw_json)
-                                    txt = _extract_gemini_text(parsed)
-                                    if txt:
-                                        yield txt
-                                except Exception:
-                                    pass
-                        break
+                            if resp.status != 200:
+                                body_preview = (await resp.text())[:300]
+                                print(f"[GEMINI] {model_name} HTTP {resp.status} ({payload_name}, key #{key_idx}): {body_preview}")
+                                errors.append(f"{model_name}:{resp.status}")
+                                skip_keys.add(key_idx)
+                                await asyncio.sleep(0.6)
+                                continue
 
-            except asyncio.TimeoutError:
-                print(f"[GEMINI] Zaman aşımı! Key #{key_idx} yanıt vermedi.")
-                skip_keys.add(key_idx)
-            except Exception as e:
-                print(f"[GEMINI] İstek sırasında beklenmedik hata: {e}")
-                skip_keys.add(key_idx)
-                await asyncio.sleep(0.5)
+                            success = True
+                            buffer = ""
+                            async for line_bytes in resp.content:
+                                line = line_bytes.decode('utf-8', errors='replace')
+                                buffer += line
+                                while "\n" in buffer:
+                                    current_line, buffer = buffer.split("\n", 1)
+                                    current_line = current_line.strip()
+                                    if not current_line.startswith("data:"):
+                                        continue
+                                    raw_json = current_line[5:].strip()
+                                    if not raw_json:
+                                        continue
+                                    try:
+                                        parsed = json.loads(raw_json)
+                                        txt = _extract_gemini_text(parsed)
+                                        if txt:
+                                            yield txt
+                                    except Exception:
+                                        pass
+                            break
+
+                except asyncio.TimeoutError:
+                    print(f"[GEMINI] Zaman aşımı! {model_name} key #{key_idx} yanıt vermedi.")
+                    errors.append(f"{model_name}:timeout")
+                    skip_keys.add(key_idx)
+                except Exception as e:
+                    print(f"[GEMINI] {model_name} istek hatasi: {e}")
+                    errors.append(f"{model_name}:{type(e).__name__}")
+                    skip_keys.add(key_idx)
+                    await asyncio.sleep(0.5)
 
     if not success:
-        yield "[!] Su an yogunluk var, tekrar dener misin?"
+        yield _model_failure_message(errors)
+    else:
+        _set_last_model_errors([])
 
 
 # ============================================================
@@ -584,6 +646,8 @@ async def gemma_cevap_async(message, conversation, sess, user_name=None, image_d
             resp_cache_set_key(cache_key, result)
         return result
 
+    if not (live_summary or "").strip() and LAST_MODEL_ERRORS:
+        return _model_failure_message(LAST_MODEL_ERRORS)
     return _build_live_fallback(message, live_summary)
 
 
@@ -665,7 +729,7 @@ async def gemma_cevap_stream(message, conversation, sess, user_name=None, image_
             yield chunk
 
     if not yielded_any:
-        yield "[!] Su an yogunluk var, tekrar dener misin?"
+        yield "[!] Şu an yanıt üretemedim. Biraz sonra tekrar dener misin?"
     elif cache_key:
         text = "".join(collected).strip()
         if text and not text.startswith("[!"):
