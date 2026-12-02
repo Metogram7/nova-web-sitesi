@@ -25,6 +25,27 @@ STORE_URL       = os.getenv("STORE_URL", "https://play.google.com/store/apps/det
 # ============================================================
 # API KEY'LER
 # ============================================================
+def _env_any(*names, default=""):
+    for name in names:
+        value = os.getenv(name, "").strip()
+        if value:
+            return value
+    return default
+
+
+# GEMINI_API_KEY_A eski kurulumlardan kalan bir slottur; farkli
+# zamanlarda DeepSeek veya Gemini anahtari icin kullanildi. Hangi
+# anahtarin konduguna gore otomatik yonlendirilir:
+#   AIza...    -> Gemini
+#   sk-or-...  -> OpenRouter (ucretsiz yedek)
+#   gsk_...    -> Groq (ucretsiz yedek)
+#   sk-...     -> DeepSeek
+# Boylece panelde yanlis kutuya konan anahtar da calisir.
+_LEGACY_KEY_A = _env_any("GEMINI_API_KEY_A")
+_DEEPSEEK_KEY = _env_any("DEEPSEEK_API_KEY")
+_OPENROUTER_KEY = _env_any("OPENROUTER_API_KEY")
+_GROQ_KEY = _env_any("GROQ_API_KEY")
+
 GEMINI_API_KEYS = [k.strip() for k in [
     os.getenv("GEMINI_API_KEY_B", ""),
     os.getenv("GEMINI_API_KEY_C", ""),
@@ -33,8 +54,20 @@ GEMINI_API_KEYS = [k.strip() for k in [
     os.getenv("GEMINI_API_KEY_F", ""),
 ] if k.strip()]
 
-# Not: eski kurulumlarla uyumluluk için GEMINI_API_KEY_A da kabul edilir.
-DEEPSEEK_API_KEY     = (os.getenv("DEEPSEEK_API_KEY") or os.getenv("GEMINI_API_KEY_A", "")).strip()
+if _LEGACY_KEY_A:
+    if _LEGACY_KEY_A.startswith("AIza"):
+        GEMINI_API_KEYS.append(_LEGACY_KEY_A)
+    elif _LEGACY_KEY_A.startswith("sk-or-") and not _OPENROUTER_KEY:
+        _OPENROUTER_KEY = _LEGACY_KEY_A
+    elif _LEGACY_KEY_A.startswith("gsk_") and not _GROQ_KEY:
+        _GROQ_KEY = _LEGACY_KEY_A
+    elif not _DEEPSEEK_KEY:
+        _DEEPSEEK_KEY = _LEGACY_KEY_A
+
+# Ayni anahtar birden fazla slota girilmisse tekrar denemesin.
+GEMINI_API_KEYS = list(dict.fromkeys(GEMINI_API_KEYS))
+
+DEEPSEEK_API_KEY     = _DEEPSEEK_KEY
 COINGECKO_API_KEY    = os.getenv("COINGECKO_API_KEY", "").strip()
 EXCHANGERATE_API_KEY = os.getenv("EXCHANGERATE_API_KEY", "").strip()
 OPENWEATHER_API_KEY  = os.getenv("OPENWEATHER_API_KEY", "").strip()
@@ -91,8 +124,8 @@ def _env_any(*names, default=""):
     return default
 
 
-def _fallback_slot(num, name, key_env, url_env, model_env, default_url, default_models):
-    key = _env_any(key_env, f"FALLBACK_API_KEY_{num}")
+def _fallback_slot(num, name, resolved_key, url_env, model_env, default_url, default_models):
+    key = (resolved_key or _env_any(f"FALLBACK_API_KEY_{num}")).strip()
     if not key:
         return None
     url = _env_any(url_env, f"FALLBACK_BASE_URL_{num}", default=default_url)
@@ -106,20 +139,20 @@ def _fallback_slot(num, name, key_env, url_env, model_env, default_url, default_
 FALLBACK_PROVIDERS = [
     p for p in [
         _fallback_slot(
-            1, "openrouter",
-            "OPENROUTER_API_KEY", "OPENROUTER_BASE_URL", "OPENROUTER_MODELS",
+            1, "openrouter", _OPENROUTER_KEY,
+            "OPENROUTER_BASE_URL", "OPENROUTER_MODELS",
             "https://openrouter.ai/api/v1/chat/completions",
             "openrouter/free",
         ),
         _fallback_slot(
-            2, "groq",
-            "GROQ_API_KEY", "GROQ_BASE_URL", "GROQ_MODELS",
+            2, "groq", _GROQ_KEY,
+            "GROQ_BASE_URL", "GROQ_MODELS",
             "https://api.groq.com/openai/v1/chat/completions",
             "llama-3.3-70b-versatile,llama-3.1-8b-instant",
         ),
         _fallback_slot(
-            3, "fallback",
-            "FALLBACK_API_KEY_3", "FALLBACK_BASE_URL_3", "FALLBACK_MODELS_3",
+            3, "fallback", _env_any("FALLBACK_API_KEY_3"),
+            "FALLBACK_BASE_URL_3", "FALLBACK_MODELS_3",
             "", "",
         ),
     ] if p
