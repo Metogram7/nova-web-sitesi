@@ -1,9 +1,6 @@
-quart
-quart-cors
-aiohttp
-aiofiles
-firebase-admin
-werkzeug
-hypercorn
-ujson
-google-genai
+quart>=0.20,<1.0
+quart-cors>=0.7
+aiohttp>=3.9
+Brotli>=1.1
+aiofiles>=23.2
+hypercorn>=0.16

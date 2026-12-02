@@ -11,7 +11,10 @@ def rand_headers(extra: dict | None = None) -> dict:
         "User-Agent": random.choice(UA_POOL),
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
         "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.7,en;q=0.5",
-        "Accept-Encoding": "gzip, deflate, br",
+        # NOT: "br" buraya eklenmemeli. Sunucular brotli ile cevap verince
+        # aiohttp "Can not decode content-encoding: brotli" hatasi veriyor ve
+        # istek tamamen dusuyor (DDG, Bing, Flashscore, Mackolik hepsi oluyordu).
+        "Accept-Encoding": "gzip, deflate",
         "Connection": "keep-alive",
         "DNT": "1",
         "Upgrade-Insecure-Requests": "1",

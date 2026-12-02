@@ -22,6 +22,23 @@ async def _try_frankfurter(currency, sess):
     return None
 
 
+async def _try_tcmb(currency, sess):
+    """Resmi gunluk kurlar (TCMB). API key gerektirmez, cok guvenilir."""
+    try:
+        status, text = await safe_get(sess, "https://www.tcmb.gov.tr/kurlar/today.xml", timeout=8)
+        if status == 200 and text:
+            block = re.search(rf'<Currency[^>]*Kod="{currency}".*?</Currency>', text, re.S)
+            if block:
+                rate = (re.search(r"<ForexSelling>([\d.]+)</ForexSelling>", block.group(0))
+                        or re.search(r"<ForexBuying>([\d.]+)</ForexBuying>", block.group(0)))
+                if rate:
+                    return {"snippet": f"1 {currency} = {float(rate.group(1)):.4f} TRY (TCMB resmi kuru).",
+                            "src": "tcmb"}
+    except Exception:
+        pass
+    return None
+
+
 async def _try_erapi(currency, sess):
     """Önce ücretli API, yoksa ücretsiz open.er-api.com"""
     er_url = (f"https://v6.exchangerate-api.com/v6/{EXCHANGERATE_API_KEY}/latest/{currency}"
@@ -55,6 +72,8 @@ async def scrape_exchange_rate(query, sess):
         result = await _try_erapi(currency, sess)
         if not result:
             result = await _try_frankfurter(currency, sess)
+        if not result:
+            result = await _try_tcmb(currency, sess)
         if not result:
             result = await _try_scrape_bigpara(currency, sess)
         if result:

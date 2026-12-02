@@ -15,6 +15,12 @@ CACHE_FILE        = get_path("cache.json")
 TOKENS_FILE       = get_path("tokens.json")
 SHARED_CHATS_FILE = get_path("shared_chats.json")
 NIGHT_SHIFT_FILE  = get_path("night_shift_tasks.json")
+PLUS_FILE         = get_path("plus_users.json")
+USAGE_FILE        = get_path("usage.json")
+
+# Genel yayın adresi (paylaşım linkleri, assetlinks vb.)
+PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://nova-chat-d50f.onrender.com").rstrip("/")
+STORE_URL       = os.getenv("STORE_URL", "https://play.google.com/store/apps/details?id=com.novawebb.app")
 
 # ============================================================
 # API KEY'LER
@@ -27,7 +33,8 @@ GEMINI_API_KEYS = [k.strip() for k in [
     os.getenv("GEMINI_API_KEY_F", ""),
 ] if k.strip()]
 
-DEEPSEEK_API_KEY     = os.getenv("GEMINI_API_KEY_A", "").strip()
+# Not: eski kurulumlarla uyumluluk için GEMINI_API_KEY_A da kabul edilir.
+DEEPSEEK_API_KEY     = (os.getenv("DEEPSEEK_API_KEY") or os.getenv("GEMINI_API_KEY_A", "")).strip()
 COINGECKO_API_KEY    = os.getenv("COINGECKO_API_KEY", "").strip()
 EXCHANGERATE_API_KEY = os.getenv("EXCHANGERATE_API_KEY", "").strip()
 OPENWEATHER_API_KEY  = os.getenv("OPENWEATHER_API_KEY", "").strip()
@@ -41,6 +48,8 @@ APIFOOTBALL_KEY      = os.getenv("APIFOOTBALL_KEY", "").strip()
 GEMINI_MODEL_NAME    = "gemini-2.5-flash-lite"
 GEMINI_REST_URL_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 MODEL_TIMEOUT_SECS   = 18
+GEN_DEADLINE_SECS    = int(os.getenv("GEN_DEADLINE_SECS", "45"))
+REPORT_TIMEOUT_SECS  = int(os.getenv("REPORT_TIMEOUT_SECS", "60"))
 LIVE_DATA_TIMEOUT_SECS = 8
 KEY_COOLDOWN_SECS    = 60
 
@@ -53,9 +62,69 @@ DEEPSEEK_REST_URL      = "https://api.deepseek.com/v1/chat/completions"
 # ============================================================
 # CACHE AYARLARI
 # ============================================================
-RESP_CACHE_TTL  = 300
-RESP_CACHE_MAX  = 200
-SEARCH_CACHE_TTL = 180
+RESP_CACHE_TTL   = int(os.getenv("RESP_CACHE_TTL", "600"))
+RESP_CACHE_MAX   = int(os.getenv("RESP_CACHE_MAX", "500"))
+SEARCH_CACHE_TTL = int(os.getenv("SEARCH_CACHE_TTL", "180"))
+SEARCH_CACHE_MAX = int(os.getenv("SEARCH_CACHE_MAX", "1000"))
+
+# ============================================================
+# PLUS SİSTEMİ
+# ============================================================
+# Sahibine/ekiplere sınırsız erişim. Virgülle ayrılmış kullanıcı ID'leri.
+# Eski isim (PLUS_USER_IDS) ile geriye dönük uyumludur.
+PLUS_OWNER_IDS = {
+    x.strip() for x in
+    (os.getenv("PLUS_OWNER_IDS") or os.getenv("PLUS_USER_IDS", "")).split(",")
+    if x.strip()
+}
+PLUS_DEFAULT_DAYS = int(os.getenv("PLUS_DEFAULT_DAYS", "30"))
+# Admin uçlarını koruyan token. Boşsa admin uçları kapalıdır.
+ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "").strip()
+
+# ============================================================
+# KOTA / RATE LIMIT (maliyet kontrolü)
+# ============================================================
+FREE_DAILY_LIMIT   = int(os.getenv("FREE_DAILY_LIMIT", "40"))
+PLUS_DAILY_LIMIT   = int(os.getenv("PLUS_DAILY_LIMIT", "300"))
+OWNER_DAILY_LIMIT  = int(os.getenv("OWNER_DAILY_LIMIT", "0"))   # 0 = sınırsız
+
+FREE_PER_MINUTE    = int(os.getenv("FREE_PER_MINUTE", "8"))
+PLUS_PER_MINUTE    = int(os.getenv("PLUS_PER_MINUTE", "30"))
+FREE_MIN_INTERVAL  = float(os.getenv("FREE_MIN_INTERVAL", "0.8"))
+PLUS_MIN_INTERVAL  = float(os.getenv("PLUS_MIN_INTERVAL", "0.2"))
+
+IP_PER_MINUTE      = int(os.getenv("IP_PER_MINUTE", "40"))
+IP_DAILY_LIMIT     = int(os.getenv("IP_DAILY_LIMIT", "300"))
+
+MAX_CONCURRENT_PER_USER = int(os.getenv("MAX_CONCURRENT_PER_USER", "2"))
+MAX_CONCURRENT_GLOBAL   = int(os.getenv("MAX_CONCURRENT_GLOBAL", "24"))
+GLOBAL_DAILY_REQUESTS   = int(os.getenv("GLOBAL_DAILY_REQUESTS", "5000"))
+
+FREE_NS_DAILY  = int(os.getenv("FREE_NS_DAILY", "1"))
+PLUS_NS_DAILY  = int(os.getenv("PLUS_NS_DAILY", "3"))
+NS_MAX_ACTIVE_PER_USER = int(os.getenv("NS_MAX_ACTIVE_PER_USER", "1"))
+NS_GLOBAL_DAILY = int(os.getenv("NS_GLOBAL_DAILY", "100"))
+
+# ============================================================
+# İÇERİK LİMİTLERİ (token/maliyet koruması)
+# ============================================================
+FREE_MAX_INPUT_CHARS  = int(os.getenv("FREE_MAX_INPUT_CHARS", "4000"))
+PLUS_MAX_INPUT_CHARS  = int(os.getenv("PLUS_MAX_INPUT_CHARS", "8000"))
+FREE_MAX_IMAGE_BYTES  = int(os.getenv("FREE_MAX_IMAGE_BYTES", str(10 * 1024 * 1024)))
+PLUS_MAX_IMAGE_BYTES  = int(os.getenv("PLUS_MAX_IMAGE_BYTES", str(16 * 1024 * 1024)))
+MAX_REQUEST_BYTES     = int(os.getenv("MAX_REQUEST_BYTES", str(20 * 1024 * 1024)))
+
+FREE_MAX_OUTPUT_TOKENS = int(os.getenv("FREE_MAX_OUTPUT_TOKENS", "800"))
+PLUS_MAX_OUTPUT_TOKENS = int(os.getenv("PLUS_MAX_OUTPUT_TOKENS", "1600"))
+FREE_HISTORY_MESSAGES  = int(os.getenv("FREE_HISTORY_MESSAGES", "8"))
+PLUS_HISTORY_MESSAGES  = int(os.getenv("PLUS_HISTORY_MESSAGES", "16"))
+FREE_HISTORY_CHARS     = int(os.getenv("FREE_HISTORY_CHARS", "3000"))
+PLUS_HISTORY_CHARS     = int(os.getenv("PLUS_HISTORY_CHARS", "6000"))
+
+MAX_HISTORY_MESSAGES   = int(os.getenv("MAX_HISTORY_MESSAGES", "40"))
+MAX_CHATS_PER_USER     = int(os.getenv("MAX_CHATS_PER_USER", "50"))
+SHARE_TTL_DAYS         = int(os.getenv("SHARE_TTL_DAYS", "30"))
+SHARE_MAX_MESSAGES     = int(os.getenv("SHARE_MAX_MESSAGES", "100"))
 
 _NO_CACHE_RE = re.compile(
     r"(saat|bugün|şimdi|anlık|dolar|euro|bitcoin|btc|hava|fiyat|kur|"

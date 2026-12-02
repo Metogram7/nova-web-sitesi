@@ -9,21 +9,28 @@ from datetime import datetime, timezone, timedelta
 import aiofiles
 from quart import jsonify, request, websocket
 
-from config import NIGHT_SHIFT_FILE, GEMINI_API_KEYS
+from config import (
+    NIGHT_SHIFT_FILE, GEMINI_API_KEYS, REPORT_TIMEOUT_SECS,
+)
 from gemini import _generate_with_gemini
 from scrapers import fetch_live_data_full
 from utils import rand_headers, clean_html, safe_get, safe_post
+import limits
+import plus as plus_mod
 
 # ============================================================
 # GECE GÖREVİ SİSTEMİ (Night Shift Autonomous Agent)
 # ============================================================
 NS_TZ = timezone(timedelta(hours=3))  # Türkiye saati — mevcut backend ile uyumlu
-NS_WS_CLIENTS: set = set()
+# ws -> user_id (None = eski istemciler için tüm görevleri alır)
+NS_WS_CLIENTS: dict = {}
 NS_AGENT_TICK_SECS = 15
 NS_MAX_ITERATIONS = 3          # evaluate → yeniden araştırma döngüsü sınırı
 NS_TASK_TTL_HOURS = 7 * 24     # geçmiş görevler 7 gün sonra temizlenir
+NS_MAX_FAILURES = 3            # üst üste hata sonrası görev FAILED olur
 NS_TASKS: dict = {}
 NS_SESSION = None
+_NS_SAVE_LOCK = asyncio.Lock()
 
 
 def ns_set_session(sess):
@@ -61,6 +68,16 @@ def ns_parse_dt(text: str) -> datetime | None:
         return None
 
 
+def ns_active_count(user_id: str) -> int:
+    """Kullanıcının devam eden (PENDING/RUNNING/WAITING) görev sayısı."""
+    if not user_id:
+        return 0
+    return sum(
+        1 for t in NS_TASKS.values()
+        if t.get("userId") == user_id and t.get("status") in ("PENDING", "RUNNING", "WAITING")
+    )
+
+
 def ns_new_task(user_id: str, parsed: dict) -> dict:
     now = ns_now()
     task = {
@@ -72,6 +89,7 @@ def ns_new_task(user_id: str, parsed: dict) -> dict:
         "webResources": [r for r in parsed.get("web_resources", []) if str(r).strip()] or [],
         "outputType": parsed.get("output_type") or "rapor",
         "reportFormat": parsed.get("report_format") or "pdf",
+        "plan": parsed.get("_plan") or "free",
         "status": "PENDING",
         "progress": 0,
         "currentStep": "waiting",
@@ -80,6 +98,7 @@ def ns_new_task(user_id: str, parsed: dict) -> dict:
         "errors": [],
         "actions": [],
         "files": [],
+        "failures": 0,
         "createdAt": ns_iso(now),
         "startedAt": ns_iso(parsed.get("_start_dt") or now),
         "dueTime": ns_iso(parsed.get("_due_dt")),
@@ -148,25 +167,28 @@ _NS_RESEARCH_HINT_RE = re.compile(
 
 
 def ns_detect_request(message: str) -> bool:
-    m = message.lower()
+    m = (message or "").lower()
     if "gece görevi" in m or "gece görevi oluştur" in m:
         return True
-    if any(w in m for w in ["uyurken", "gece boyunca", "uyanınca", "uyanınca", "sabaha kadar"]):
+    if any(w in m for w in ["uyurken", "gece boyunca", "uyanınca", "sabaha kadar"]):
         return True
     return bool(_NS_TIME_HINT_RE.search(m) and _NS_RESEARCH_HINT_RE.search(m))
 
 
 def ns_detect_cancel(message: str) -> bool:
-    m = message.lower()
+    m = (message or "").lower()
     if ("iptal et" in m or "durdur" in m or "vazgeç" in m) and ("gece görevi" in m or "görev" in m):
         return True
     return False
 
 
 # ── Gemini ile yapılandırılmış görev ayrıştırma ────────────────
-_NS_PARSE_SYS = """Sen bir görev ayrıştırıcısısın. Kullanıcının doğal dildeki isteğini yapılandırılmış JSON'a çevirirsin.
+def _ns_parse_sys() -> str:
+    """Bugünün tarihini dinamik olarak içeren ayrıştırıcı prompt'u."""
+    now = ns_now()
+    return f"""Sen bir görev ayrıştırıcısısın. Kullanıcının doğal dildeki isteğini yapılandırılmış JSON'a çevirirsin.
 SADECE geçerli JSON döndür, başka hiçbir şey yazma. Şema:
-{
+{{
  "title": "kısa görev başlığı",
  "description": "görevin tam açıklaması",
  "research_topics": ["araştırılacak konular"],
@@ -175,22 +197,24 @@ SADECE geçerli JSON döndür, başka hiçbir şey yazma. Şema:
  "due_time": "ISO tarihi YYYY-MM-DDTHH:MM:SS (teslim zamanı) — mutlaka doldur",
  "output_type": "rapor",
  "report_format": "pdf"
-}
-Zaman hesaplamasını kendin yap: 'sabah 07:00' → bugün saat 07:00 (geçtiyse yarın), 'yarın 09:30' → yarın, '3 saat sonra' → şimdi +3 saat, 'saat 06:45' → bugün 06:45 (geçtiyse yarın). Bugün: 2026-08-17."""
+}}
+Zaman hesaplamasını kendin yap: 'sabah 07:00' → bugün saat 07:00 (geçtiyse yarın), 'yarın 09:30' → yarın, '3 saat sonra' → şimdi +3 saat, 'saat 06:45' → bugün 06:45 (geçtiyse yarın).
+Şu anki tarih/saat: {now.strftime('%Y-%m-%d %H:%M')} (Türkiye saati)."""
 
 
 async def ns_parse_request(message: str, sess) -> dict | None:
     if not GEMINI_API_KEYS:
         return None
+    sys_prompt = _ns_parse_sys()
     try:
         payload = {
             "contents": [{"role": "user", "parts": [{"text": message[:1200]}]}],
-            "systemInstruction": {"parts": [{"text": _NS_PARSE_SYS}]},
+            "systemInstruction": {"parts": [{"text": sys_prompt}]},
             "generationConfig": {"temperature": 0.1, "maxOutputTokens": 600,
                                  "responseMimeType": "application/json"},
         }
-        text = await _generate_with_gemini(sess, payload, _NS_PARSE_SYS, message, "")
-        text = text.strip()
+        text = await _generate_with_gemini(sess, payload, sys_prompt, message, "")
+        text = (text or "").strip()
         start, end = text.find("{"), text.rfind("}")
         if start == -1 or end == -1:
             return None
@@ -229,7 +253,8 @@ def ns_fallback_parse(message: str) -> dict:
     }
 
 
-async def ns_create_from_message(user_id: str, message: str, sess) -> dict | None:
+async def ns_create_from_message(user_id: str, message: str, sess,
+                                 is_plus: bool = False) -> dict | None:
     try:
         parsed = await ns_parse_request(message, sess)
         if not parsed:
@@ -237,6 +262,7 @@ async def ns_create_from_message(user_id: str, message: str, sess) -> dict | Non
         parsed["_due_dt"] = ns_parse_dt(parsed.get("due_time")) or ns_fallback_time(message) \
                             or ns_now() + timedelta(hours=6)
         parsed["_start_dt"] = ns_parse_dt(parsed.get("start_time")) or ns_now()
+        parsed["_plan"] = "plus" if is_plus else "free"
         task = ns_new_task(user_id, parsed)
         NS_TASKS[task["id"]] = task
         await ns_save()
@@ -281,13 +307,28 @@ async def ns_load():
 
 
 async def ns_save():
-    try:
-        tmp = NIGHT_SHIFT_FILE + ".tmp"
-        async with aiofiles.open(tmp, 'w', encoding='utf-8') as f:
-            await f.write(json.dumps(NS_TASKS, ensure_ascii=False, indent=2))
-        os.replace(tmp, NIGHT_SHIFT_FILE)
-    except Exception as e:
-        print(f"[NS] Kayıt hatası: {e}")
+    async with _NS_SAVE_LOCK:
+        try:
+            tmp = NIGHT_SHIFT_FILE + ".tmp"
+            async with aiofiles.open(tmp, 'w', encoding='utf-8') as f:
+                await f.write(json.dumps(NS_TASKS, ensure_ascii=False, indent=2, default=str))
+            os.replace(tmp, NIGHT_SHIFT_FILE)
+        except Exception as e:
+            print(f"[NS] Kayıt hatası: {e}")
+
+
+def ns_cleanup_old_tasks() -> int:
+    """TTL'i dolmuş bitmiş görevleri temizler (bellek/dosya şişmesini önler)."""
+    cutoff = ns_now() - timedelta(hours=NS_TASK_TTL_HOURS)
+    removed = 0
+    for tid, t in list(NS_TASKS.items()):
+        if t.get("status") in ("PENDING", "RUNNING", "WAITING"):
+            continue
+        ts = ns_parse_dt(t.get("completedAt") or t.get("cancelledAt") or t.get("createdAt"))
+        if ts and ts < cutoff:
+            NS_TASKS.pop(tid, None)
+            removed += 1
+    return removed
 
 
 # ── WS yayını ──────────────────────────────────────────────────
@@ -296,14 +337,19 @@ async def ns_broadcast(event_type: str, task: dict):
         return
     try:
         payload = json.dumps({"type": event_type, "task": task}, ensure_ascii=False, default=str)
+        task_user = task.get("userId")
         dead = []
-        for ws in list(NS_WS_CLIENTS):
+        for ws, uid in list(NS_WS_CLIENTS.items()):
+            # Abone olan istemciler yalnızca kendi görevlerini alır.
+            # user_id'siz (eski istemci) bağlantılar geriye dönük tümünü alır.
+            if uid and task_user and uid != task_user:
+                continue
             try:
                 await ws.send(payload)
             except Exception:
                 dead.append(ws)
         for ws in dead:
-            NS_WS_CLIENTS.discard(ws)
+            NS_WS_CLIENTS.pop(ws, None)
     except Exception as e:
         print(f"[NS] WS yayın hatası: {e}")
 
@@ -328,11 +374,13 @@ async def ns_persist(task: dict, event_type: str = "task_update"):
 async def ns_research_query(query: str, sess) -> list[dict]:
     results: list[dict] = []
     seen = set()
+
     def add(r: dict):
         k = (r.get("url") or r.get("title") or "")[:80]
         if k and k not in seen:
             seen.add(k)
             results.append(r)
+
     # DDG HTML (link + başlık + özet)
     try:
         hdr = rand_headers()
@@ -433,7 +481,7 @@ SADECE JSON döndür: {"topics": ["konu1", "konu2", ...]} — 2-6 konu, kısa ve
     }
     try:
         text = await _generate_with_gemini(sess, payload, sys, user, "")
-        start, end = text.find("{"), text.rfind("}")
+        start, end = (text or "").find("{"), (text or "").rfind("}")
         if start != -1 and end != -1:
             data = json.loads(text[start:end + 1])
             topics = [t for t in data.get("topics", []) if str(t).strip()]
@@ -501,7 +549,7 @@ SADECE JSON döndür: {"complete": true/false, "extra_topics": ["varsa ek konula
     }
     try:
         text = await _generate_with_gemini(sess, payload, sys, "değerlendir", "")
-        start, end = text.find("{"), text.rfind("}")
+        start, end = (text or "").find("{"), (text or "").rfind("}")
         if start != -1 and end != -1:
             data = json.loads(text[start:end + 1])
             if not data.get("complete", True):
@@ -537,13 +585,16 @@ Kaynaklar bölümünde URL'ler madde olarak listelensin."""
         for s in r.get("sources", [])[:5]:
             lines.append(f"- Kaynak: {s.get('title', '')} | {s.get('url', '')} | {s.get('date', '')}")
     user = "\n".join(lines)[:12000]
+    max_tokens = 4096 if task.get("plan") == "plus" else 2600
     payload = {
         "contents": [{"role": "user", "parts": [{"text": user}]}],
         "systemInstruction": {"parts": [{"text": sys}]},
-        "generationConfig": {"temperature": 0.4, "maxOutputTokens": 4096},
+        "generationConfig": {"temperature": 0.4, "maxOutputTokens": max_tokens},
     }
     try:
-        return (await _generate_with_gemini(sess, payload, sys, task["title"], "")) or _ns_report_fallback(task)
+        return (await _generate_with_gemini(
+            sess, payload, sys, task["title"], "", timeout=REPORT_TIMEOUT_SECS
+        )) or _ns_report_fallback(task)
     except Exception:
         return _ns_report_fallback(task)
 
@@ -619,7 +670,13 @@ async def ns_advance(task: dict, sess) -> None:
         await ns_persist(task)
         return
     if step == "report":
-        task["reportText"] = await ns_build_report(task, sess)
+        try:
+            task["reportText"] = await asyncio.wait_for(
+                ns_build_report(task, sess), timeout=REPORT_TIMEOUT_SECS + 10
+            )
+        except asyncio.TimeoutError:
+            print(f"[NS] Rapor zaman aşımı: {task['id']}")
+            task["reportText"] = _ns_report_fallback(task)
         task["reportReady"] = True
         ns_update_step(task, "report", "done")
         task["actions"].append("✓ Rapor oluşturuldu.")
@@ -644,11 +701,39 @@ async def ns_advance(task: dict, sess) -> None:
         return
 
 
+async def ns_safe_advance(task: dict, sess) -> None:
+    """Tek görev hatası tüm agent döngüsünü durdurmasın."""
+    try:
+        await ns_advance(task, sess)
+        task["failures"] = 0
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        traceback.print_exc()
+        task["failures"] = int(task.get("failures", 0)) + 1
+        task.setdefault("errors", []).append({
+            "step": task.get("currentStep", ""),
+            "message": str(e)[:300],
+            "at": ns_iso(ns_now()),
+        })
+        if task["failures"] >= NS_MAX_FAILURES:
+            task["status"] = "FAILED"
+            task["actions"].append("❌ Görev, tekrarlanan hatalar nedeniyle durduruldu.")
+            await ns_persist(task, "task_failed")
+        else:
+            task["actions"].append(
+                f"⚠ Adım hatası ({task['failures']}/{NS_MAX_FAILURES}), tekrar denenecek."
+            )
+            await ns_persist(task)
+
+
 async def ns_agent_loop(sess):
     print("[NS] Gece görevi agent döngüsü başladı.")
+    tick = 0
     while True:
         try:
             await asyncio.sleep(NS_AGENT_TICK_SECS)
+            tick += 1
             now = ns_now()
             pending_advance = None
             for task in list(NS_TASKS.values()):
@@ -669,30 +754,69 @@ async def ns_agent_loop(sess):
                         task["actions"].append("✅ Gece görevi tamamlandı. Rapor hazır!")
                         await ns_persist(task, "task_completed")
             if pending_advance:
-                await ns_advance(pending_advance, sess)
+                await ns_safe_advance(pending_advance, sess)
+
+            # Saatte bir: süresi dolmuş görevleri temizle.
+            if tick % 240 == 0:
+                removed = ns_cleanup_old_tasks()
+                if removed:
+                    print(f"[NS] {removed} eski görev temizlendi.")
+                    await ns_save()
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
             print(f"[NS] Agent döngü hatası: {e}")
             await asyncio.sleep(5)
 
 
 # ── API ROUTE'LAR ──────────────────────────────────────────────
+def _client_ip() -> str:
+    fwd = request.headers.get("X-Forwarded-For", "")
+    if fwd:
+        return fwd.split(",")[0].strip() or "unknown"
+    return request.remote_addr or "unknown"
+
+
 def register_routes(app):
     @app.route("/api/night_shift/create", methods=["POST"])
     async def ns_create_api():
         try:
-            data = await request.get_json()
+            data = await request.get_json(silent=True)
             if not data or not data.get("message"):
                 return jsonify({"error": "message gerekli"}), 400
-            user_id = data.get("userId", "anon")
+            user_id = str(data.get("userId") or "anon")[:128]
+
             tz_min = data.get("client_tz_offset_minutes")
             global NS_TZ
             if tz_min is not None:
                 try:
-                    NS_TZ = timezone(timedelta(minutes=int(tz_min)))
+                    minutes = int(tz_min)
+                    if -12 * 60 <= minutes <= 14 * 60:
+                        NS_TZ = timezone(timedelta(minutes=minutes))
                 except Exception:
                     pass
+
+            is_plus = plus_mod.is_plus(user_id)
+            owner = plus_mod.is_owner(user_id)
+
+            # Kota / maliyet kontrolü
+            decision = limits.check_night_shift(
+                user_id, _client_ip(), is_plus, owner, ns_active_count(user_id)
+            )
+            if not decision["allowed"]:
+                return jsonify({
+                    "error": decision.get("message", "Gece görevi limitine ulaştın."),
+                    "code": decision.get("code"),
+                    "limit": decision.get("limit"),
+                    "used": decision.get("used"),
+                    "remaining": decision.get("remaining", 0),
+                    "reset_at": decision.get("reset_at"),
+                }), 429
+
             sess = NS_SESSION
-            task = await ns_create_from_message(user_id, data["message"], sess)
+            task = await ns_create_from_message(
+                user_id, str(data["message"])[:4000], sess, is_plus=is_plus
+            )
             if not task:
                 return jsonify({"error": "Görev oluşturulamadı"}), 500
             return jsonify({"success": True, "task": task}), 200
@@ -705,7 +829,7 @@ def register_routes(app):
         user_id = request.args.get("userId", "anon")
         tasks = [t for t in NS_TASKS.values() if t["userId"] == user_id]
         tasks.sort(key=lambda t: t.get("createdAt", ""), reverse=True)
-        return jsonify({"tasks": tasks}), 200
+        return jsonify({"tasks": tasks[:50]}), 200
 
     @app.route("/api/night_shift/status", methods=["GET"])
     async def ns_status_api():
@@ -713,6 +837,9 @@ def register_routes(app):
         task = NS_TASKS.get(task_id)
         if not task:
             return jsonify({"error": "Görev bulunamadı"}), 404
+        uid = request.args.get("userId")
+        if uid and task.get("userId") != uid:
+            return jsonify({"error": "Bu görev size ait değil"}), 403
         return jsonify({"task": task}), 200
 
     @app.route("/api/night_shift/cancel", methods=["POST"])
@@ -720,11 +847,13 @@ def register_routes(app):
         try:
             data = await request.get_json() or {}
             task_id = data.get("id")
-            user_id = data.get("userId", "anon")
+            user_id = str(data.get("userId") or "anon")[:128]
             if task_id:
                 task = NS_TASKS.get(task_id)
                 if not task:
                     return jsonify({"error": "Görev bulunamadı"}), 404
+                if task.get("userId") != user_id:
+                    return jsonify({"error": "Bu görev size ait değil"}), 403
                 if task["status"] not in ("PENDING", "RUNNING", "WAITING"):
                     return jsonify({"error": "Bu görev artık iptal edilemez"}), 400
                 task["status"] = "CANCELLED"
@@ -745,24 +874,58 @@ def register_routes(app):
         task = NS_TASKS.get(task_id)
         if not task:
             return jsonify({"error": "Görev bulunamadı"}), 404
+        uid = request.args.get("userId")
+        if uid and task.get("userId") != uid:
+            return jsonify({"error": "Bu görev size ait değil"}), 403
         return jsonify({"taskId": task_id, "reportText": task.get("reportText", ""),
                         "title": task["title"], "status": task["status"]}), 200
 
     # ── /ws/night_shift — canlı görev güncellemeleri ───────────────
     @app.websocket("/ws/night_shift")
     async def ws_night_shift_handler():
-        await websocket.accept()
-        NS_WS_CLIENTS.add(websocket)
-        print(f"[NS] WS client bağlandı ({len(NS_WS_CLIENTS)} toplam)")
+        ws = websocket._get_current_object()
+        # Yeni istemciler ?userId=... ile abone olabilir. Eski istemciler
+        # parametresiz bağlanır ve geriye dönük uyumluluk için tüm
+        # görev güncellemelerini alır.
+        try:
+            uid = (websocket.args.get("userId") or "").strip() or None
+        except Exception:
+            uid = None
+        NS_WS_CLIENTS[ws] = uid
+        print(f"[NS] WS client bağlandı ({len(NS_WS_CLIENTS)} toplam, user={uid or '-'})")
         try:
             while True:
                 try:
-                    await websocket.receive(timeout=30)
+                    raw = await asyncio.wait_for(ws.receive(), timeout=30)
                 except asyncio.TimeoutError:
-                    # bağlantıyı canlı tut (ping bekleniyor)
+                    # Bağlantıyı canlı tut; kopmuş soketleri fark et.
+                    try:
+                        await ws.send(json.dumps({"type": "ping"}))
+                    except Exception:
+                        break
                     continue
+                if not raw:
+                    break
+                try:
+                    msg = json.loads(raw)
+                except Exception:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                mtype = str(msg.get("type") or "")
+                if mtype == "subscribe":
+                    new_uid = str(msg.get("userId") or "").strip() or None
+                    NS_WS_CLIENTS[ws] = new_uid
+                    await ws.send(json.dumps(
+                        {"type": "subscribed", "userId": new_uid or ""},
+                        ensure_ascii=False,
+                    ))
+                elif mtype == "ping":
+                    await ws.send(json.dumps({"type": "pong"}))
+        except asyncio.CancelledError:
+            raise
         except Exception:
             pass
         finally:
-            NS_WS_CLIENTS.discard(websocket)
+            NS_WS_CLIENTS.pop(ws, None)
             print(f"[NS] WS client ayrıldı ({len(NS_WS_CLIENTS)} toplam)")

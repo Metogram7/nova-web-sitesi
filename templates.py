@@ -1,7 +1,13 @@
 """Static HTML pages for shared chat view and room join."""
 
+import html
+
 
 STORE_URL = "https://play.google.com/store/apps/details?id=com.novawebb.app"
+
+
+def _esc(value) -> str:
+    return html.escape(str(value if value is not None else ""), quote=True)
 
 
 def _intent_url(fallback_url: str) -> str:
@@ -10,15 +16,19 @@ def _intent_url(fallback_url: str) -> str:
 
 
 def shared_chat_html(share_id: str, data: dict) -> str:
-    title = data.get("title", "Nova AI Sohbeti")
-    created = data.get("created_at", "")[:10]
-    messages = data.get("messages", [])
-    user_name = data.get("user_name", "Kullanıcı")
+    title = _esc(data.get("title") or "Nova AI Sohbeti")
+    created = _esc((data.get("created_at") or "")[:10])
+    messages = data.get("messages") or []
+    user_name = _esc(data.get("user_name") or "Kullanıcı")
+    expires_at = _esc((data.get("expires_at") or "")[:10])
 
     msgs_html = ""
     for msg in messages:
         sender = msg.get("sender", "user")
-        text = (msg.get("text", "") or "").replace("<", "&lt;").replace(">", "&gt;").replace("\n", "<br>")
+        raw_text = msg.get("text")
+        if raw_text is None:
+            raw_text = msg.get("message", "")
+        text = _esc(raw_text).replace("\n", "<br>")
         is_nova = sender in ("bot", "nova")
         bg = "#1a2744" if is_nova else "#151f35"
         border = "#38bdf8" if is_nova else "#8b5cf6"
@@ -30,6 +40,7 @@ def shared_chat_html(share_id: str, data: dict) -> str:
         </div>"""
 
     open_app_url = _intent_url(STORE_URL)
+    expiry_note = f" &nbsp;·&nbsp; ⏳ {expires_at} tarihine kadar" if expires_at else ""
 
     return f"""<!DOCTYPE html>
 <html lang="tr">
@@ -39,7 +50,7 @@ def shared_chat_html(share_id: str, data: dict) -> str:
 <title>{title} — Nova AI</title>
 <meta property="og:title" content="{title}">
 <meta property="og:description" content="Nova AI ile yapılmış sohbeti görüntüle — nova-chat-d50f.onrender.com">
-<meta property="og:url" content="https://nova-chat-d50f.onrender.com/share/{share_id}">
+<meta property="og:url" content="https://nova-chat-d50f.onrender.com/share/{_esc(share_id)}">
 <style>
 *{{box-sizing:border-box;margin:0;padding:0}}
 body{{background:#090e1c;color:#e2e8f0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;min-height:100vh}}
@@ -78,7 +89,7 @@ body{{background:#090e1c;color:#e2e8f0;font-family:-apple-system,BlinkMacSystemF
   </div>
   <div class="badge">PAYLAŞILAN SOHBET</div>
   <div class="chat-title">{title}</div>
-  <div class="meta">📅 {created} &nbsp;·&nbsp; 👁 {data.get('view_count',1)} görüntülenme &nbsp;·&nbsp; 💬 {len(messages)} mesaj</div>
+  <div class="meta">📅 {created} &nbsp;·&nbsp; 👁 {_esc(data.get('view_count', 1))} görüntülenme &nbsp;·&nbsp; 💬 {len(messages)} mesaj{expiry_note}</div>
   {msgs_html}
   <div class="footer">
     <p style="color:#334155;font-size:12px;margin-bottom:14px">Nova AI ile oluşturuldu</p>
@@ -90,7 +101,12 @@ body{{background:#090e1c;color:#e2e8f0;font-family:-apple-system,BlinkMacSystemF
 
 
 def join_room_html(room_code: str) -> str:
-    intent_url = f"intent://join/{room_code}#Intent;scheme=novawebb;package=com.novawebb.app;S.browser_fallback_url={STORE_URL.replace(':', '%3A').replace('/', '%2F').replace('?', '%3F').replace('=', '%3D')};end"
+    code = _esc((room_code or "").strip().upper())
+    fallback = STORE_URL.replace(":", "%3A").replace("/", "%2F").replace("?", "%3F").replace("=", "%3D")
+    intent_url = (
+        f"intent://join/{code}#Intent;scheme=novawebb;package=com.novawebb.app;"
+        f"S.browser_fallback_url={fallback};end"
+    )
 
     return f"""<!DOCTYPE html>
 <html lang="tr">
@@ -136,7 +152,7 @@ h1{{font-size:22px;font-weight:800;color:#f1f5f9;margin-bottom:8px}}
   <p class="desc">Seni bir sohbet odasına davet ettiler.<br>Aşağıdaki butona bas ve odaya katıl.</p>
   <div class="code-box">
     <div class="code-lbl">ODA KODU</div>
-    <div class="code-val">{room_code}</div>
+    <div class="code-val">{code}</div>
   </div>
   <br>
   <a href="{intent_url}" class="btn-join">

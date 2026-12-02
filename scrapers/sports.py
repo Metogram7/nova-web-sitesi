@@ -5,32 +5,139 @@ from config import APIFOOTBALL_KEY
 from utils import clean_html, safe_get, rand_headers
 
 
+# Mackolik sayfasi JS ile degil, SSR ile geliyor:
+#  - puan durumu tablosu <tr data-team-name="..."> olarak HTML'de
+#  - oynanan maclar ise <script> icindeki JSON'da (HTML-escaped) duruyor
+# Eski "match-home" / "event__match" secicileri artik sayfada yok.
+MACKOLIK_STANDINGS_URL = (
+    "https://www.mackolik.com/puan-durumu/"
+    "t%C3%BCrkiye-s%C3%BCper-lig/482ofyysbdbeoxauk19yg7tdt"
+)
+
+SPOR_TAKIMLARI = [
+    "fenerbahçe", "galatasaray", "beşiktaş", "trabzonspor", "başakşehir",
+    "sivasspor", "konyaspor", "antalyaspor", "alanyaspor", "kasımpaşa",
+    "kayserispor", "göztepe", "samsunspor", "rizespor", "gaziantep",
+    "kocaelispor", "eyüpspor", "gençlerbirliği", "amed", "çorum",
+]
+
+_MATCH_RE = re.compile(
+    r'"date_time_utc":"([^"]+)","match_time":"[^"]*","status":"([^"]*)",'
+    r'"fts_A":(\d+|null),"fts_B":(\d+|null),"hts_A":(\d+|null),"hts_B":(\d+|null),'
+    r'"team_A":\{[^{}]*?"name":"([^"]*)".*?"team_B":\{[^{}]*?"name":"([^"]*)"',
+    re.S,
+)
+_ROW_RE = re.compile(r'<tr[^>]*data-team-name="([^"]+)"[^>]*>(.*?)</tr>', re.S)
+_TD_RE = re.compile(r'<td[^>]*>(.*?)</td>', re.S)
+
+
+def _norm(text: str) -> str:
+    text = (text or "").lower()
+    for a, b in (("ı", "i"), ("ş", "s"), ("ğ", "g"), ("ü", "u"),
+                 ("ö", "o"), ("ç", "c"), ("â", "a"), ("î", "i")):
+        text = text.replace(a, b)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _json_text(value: str) -> str:
+    """JSON icindeki \\u00e7 gibi kacislari cozer."""
+    try:
+        return json.loads(f'"{value}"')
+    except Exception:
+        return value
+
+
+def _find_team(msg: str) -> str | None:
+    n = _norm(msg)
+    for team in SPOR_TAKIMLARI:
+        if _norm(team) in n:
+            return _norm(team)
+    return None
+
+
+def _wants_table(msg: str) -> bool:
+    n = _norm(msg)
+    return any(w in n for w in ("puan durumu", "puan tablosu", "siralama", "lider", "kacinci"))
+
+
+async def _fetch_mackolik(sess) -> str:
+    status, html = await safe_get(
+        sess, MACKOLIK_STANDINGS_URL,
+        headers=rand_headers({"Referer": "https://www.mackolik.com/", "Accept": "text/html"}),
+        timeout=20,
+    )
+    if status != 200 or not html:
+        return ""
+    return html
+
+
+def _parse_matches(html: str) -> list[dict]:
+    text = html.replace("&quot;", '"').replace("&amp;", "&")
+    matches = []
+    for date_s, status, fa, fb, _ha, _hb, team_a, team_b in _MATCH_RE.findall(text):
+        if status != "Played" or fa == "null" or fb == "null":
+            continue
+        matches.append({
+            "date": date_s[:10],
+            "home": _json_text(team_a),
+            "away": _json_text(team_b),
+            "score": f"{fa}-{fb}",
+        })
+    return matches
+
+
+def _parse_table(html: str) -> list[str]:
+    """O | +/- | G | B | M | A | Y | Av | P"""
+    rows = []
+    for idx, (team, block) in enumerate(_ROW_RE.findall(html), start=1):
+        cells = [clean_html(c) for c in _TD_RE.findall(block)]
+        values = [c for c in cells[3:] if re.fullmatch(r"-?\d+", c)]
+        if len(values) < 8:
+            continue
+        o, _pm, g, b, m, a, y, av, p = (values + ["?"] * 9)[:9]
+        rows.append(
+            f"{idx}. {clean_html(team)} | O:{o} G:{g} B:{b} M:{m} A:{a} Y:{y} Av:{av} P:{p}"
+        )
+    return rows
+
+
 async def scrape_mackolik(query, sess):
     results = []
     msg = query.lower()
-    do_score = any(w in msg for w in ["skor", "sonuç", "maç", "kazandı", "bitti", "gol"])
-    do_table = any(w in msg for w in ["puan durumu", "puan tablosu", "sıralama", "lider"])
+    team = _find_team(msg)
+    wants_table = _wants_table(msg)
+    n = _norm(msg)
+    do_score = bool(team) or any(
+        w in n for w in ("mac", "skor", "sonuc", "kazandi", "bitti", "gol", "fikstur")
+    )
+    if not do_score and not wants_table:
+        return results
+
+    html = await _fetch_mackolik(sess)
+    if not html:
+        return results
+
     if do_score:
-        status, html = await safe_get(sess, "https://www.mackolik.com/canli-sonuclar",
-            headers=rand_headers({"Referer": "https://www.mackolik.com/"}), timeout=12)
-        if status == 200 and html:
-            matches = re.findall(
-                r'class="[^"]*match-home[^"]*"[^>]*>(.*?)</[^>]+>.*?'
-                r'class="[^"]*match-score[^"]*"[^>]*>(.*?)</[^>]+>.*?'
-                r'class="[^"]*match-away[^"]*"[^>]*>(.*?)</[^>]+>', html, re.DOTALL)
-            for home, score, away in matches[:8]:
-                h, s, a = clean_html(home), clean_html(score), clean_html(away)
-                if h and a:
-                    results.append({"snippet": f"{h} {s} {a}", "src": "mackolik"})
-    if do_table:
-        status, html = await safe_get(sess, "https://www.mackolik.com/lig/turkiye/super-lig/puan-durumu",
-            headers=rand_headers({"Referer": "https://www.mackolik.com/"}), timeout=12)
-        if status == 200 and html:
-            rows = re.findall(r'<tr[^>]*>(.*?)</tr>', html, re.DOTALL)
-            for row in rows[:6]:
-                cells = [clean_html(c) for c in re.findall(r'<td[^>]*>(.*?)</td>', row, re.DOTALL) if clean_html(c)]
-                if len(cells) >= 3:
-                    results.append({"snippet": " | ".join(cells[:7]), "src": "mackolik_table"})
+        matches = _parse_matches(html)
+        if team:
+            matches = [m for m in matches
+                       if team in _norm(m["home"]) or team in _norm(m["away"])]
+        matches.sort(key=lambda m: m["date"], reverse=True)
+        for m in matches[:3]:
+            results.append({
+                "snippet": f"[{m['date']}] {m['home']} {m['score']} {m['away']}",
+                "src": "mackolik_match",
+            })
+
+    if wants_table or not results:
+        rows = _parse_table(html)
+        for row in rows[:6]:
+            results.append({"snippet": row, "src": "mackolik_table"})
+        if team:
+            for row in rows:
+                if team in _norm(row):
+                    results.append({"snippet": row, "src": "mackolik_table"})
+                    break
     return results
 
 
@@ -41,7 +148,7 @@ async def scrape_flashscore(query, sess):
                   "sivasspor", "konyaspor", "antalyaspor", "alanyaspor", "kasımpaşa", "kayserispor"]
     team = next((t for t in spor_teams if t in msg), None)
     status, html = await safe_get(sess, "https://www.flashscore.com.tr/futbol/turkiye/super-lig/sonuclar/",
-        headers=rand_headers({"Referer": "https://www.flashscore.com.tr/"}), timeout=14)
+        headers=rand_headers({"Referer": "https://www.flashscore.com.tr/"}), timeout=8)
     if status == 200 and html:
         blocks = re.findall(r'class="[^"]*event__match[^"]*"[^>]*>(.*?)</div>', html, re.DOTALL)
         for block in blocks[:15]:
@@ -73,9 +180,16 @@ async def scrape_apifootball(query, sess):
     team_id = next((tid for team, tid in team_ids.items() if team in msg), None)
     if not team_id:
         return results
+    # api-sports.io dogrudan kullaniliyorsa x-apisports-key gerekir;
+    # rapidapi uzerinden kullaniliyorsa x-rapidapi-key gerekir. Ikisini de gonderiyoruz.
     status, text = await safe_get(sess, "https://v3.football.api-sports.io/fixtures",
         params={"team": team_id, "last": 3, "timezone": "Europe/Istanbul"},
-        headers=rand_headers({"Accept": "application/json", "x-rapidapi-key": APIFOOTBALL_KEY, "x-rapidapi-host": "v3.football.api-sports.io"}), timeout=12)
+        headers=rand_headers({
+            "Accept": "application/json",
+            "x-apisports-key": APIFOOTBALL_KEY,
+            "x-rapidapi-key": APIFOOTBALL_KEY,
+            "x-rapidapi-host": "v3.football.api-sports.io",
+        }), timeout=12)
     if status == 200 and text:
         try:
             d = json.loads(text)

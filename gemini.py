@@ -1,17 +1,21 @@
 import json
 import asyncio
 import random
-import hashlib
 from datetime import datetime, timezone, timedelta
 
 import aiohttp
 
 from config import (
     GEMINI_API_KEYS, GEMINI_MODEL_NAME, GEMINI_REST_URL_BASE,
-    MODEL_TIMEOUT_SECS, KEY_COOLDOWN_SECS,
+    MODEL_TIMEOUT_SECS, GEN_DEADLINE_SECS, KEY_COOLDOWN_SECS,
     DEEPSEEK_API_KEY, DEEPSEEK_MODEL_NAME, DEEPSEEK_REST_URL,
+    FREE_MAX_OUTPUT_TOKENS, PLUS_MAX_OUTPUT_TOKENS,
+    FREE_HISTORY_MESSAGES, PLUS_HISTORY_MESSAGES,
+    FREE_HISTORY_CHARS, PLUS_HISTORY_CHARS, is_cacheable,
 )
-from cache import is_cacheable, resp_cache_get, resp_cache_set
+from cache import (
+    make_resp_key, resp_cache_get_key, resp_cache_set_key,
+)
 from scrapers import should_search, fetch_live_data_full
 
 # ============================================================
@@ -173,15 +177,28 @@ Hızlı, doğru, akıllı ama aynı zamanda "kanka gibi" hissettiren bir asistan
 # ============================================================
 # HISTORY & CONTENT HELPERS
 # ============================================================
-def _trim_history(conversation, max_chars=6000):
+def _trim_history(conversation, max_chars=6000, max_messages=16):
     trimmed, total = [], 0
-    for msg in reversed(conversation[-16:]):
-        text = msg.get("message", "")[:800]
+    for msg in reversed(conversation[-max_messages:]):
+        text = str(msg.get("message", ""))[:800]
         total += len(text)
         if total > max_chars:
             break
         trimmed.insert(0, {**msg, "message": text})
     return trimmed
+
+
+def _split_image(image_data: str) -> tuple[str, str]:
+    """data:image/png;base64,.... -> (mime, base64)"""
+    if not image_data:
+        return "image/jpeg", ""
+    if "," in image_data:
+        header, b64 = image_data.split(",", 1)
+        mime = "image/jpeg"
+        if header.startswith("data:"):
+            mime = header[5:].split(";")[0].strip() or "image/jpeg"
+        return mime, b64
+    return "image/jpeg", image_data
 
 
 def _normalize_contents(contents):
@@ -211,7 +228,9 @@ def _normalize_contents(contents):
 # ============================================================
 # GEMINI GENERATE (NON-STREAM)
 # ============================================================
-async def _generate_with_gemini(sess, payload, sys_prompt, message, live_context, deepseek_payload=None):
+async def _generate_with_gemini(sess, payload, sys_prompt, message, live_context,
+                                deepseek_payload=None, timeout=None):
+    timeout = timeout or MODEL_TIMEOUT_SECS
     # ---- DEEPSEEK (once dene) ----
     if DEEPSEEK_API_KEY and deepseek_payload is not None:
         try:
@@ -220,7 +239,7 @@ async def _generate_with_gemini(sess, payload, sys_prompt, message, live_context
             async with _global_model_semaphore:
                 async with sess.post(
                     url, json=deepseek_payload, headers=headers,
-                    timeout=aiohttp.ClientTimeout(total=MODEL_TIMEOUT_SECS),
+                    timeout=aiohttp.ClientTimeout(total=timeout),
                 ) as resp:
                     body_text = await resp.text()
             data = json.loads(body_text) if body_text else {}
@@ -239,7 +258,11 @@ async def _generate_with_gemini(sess, payload, sys_prompt, message, live_context
 
     # ---- GEMINI ROTATION ----
     skipped: set[int] = set()
+    deadline = asyncio.get_event_loop().time() + GEN_DEADLINE_SECS
     for attempt in range(len(GEMINI_API_KEYS) + 1):
+        if asyncio.get_event_loop().time() > deadline:
+            print("[GEMINI] Genel sure siniri asildi (non-stream), deneme kesiliyor.")
+            break
         key, key_idx = await get_next_gemini_key(skip_indices=skipped)
         if key is None:
             break
@@ -270,15 +293,18 @@ async def _generate_with_gemini(sess, payload, sys_prompt, message, live_context
         success = False
         result_text = ""
         for payload_name, p_load in payloads_to_try:
-            max_retries = 3
+            max_retries = 2
             for retry_idx in range(max_retries):
+                if asyncio.get_event_loop().time() > deadline:
+                    print("[GEMINI] Genel sure siniri asildi (non-stream).")
+                    break
                 try:
                     url = f"{GEMINI_REST_URL_BASE}/{GEMINI_MODEL_NAME}:generateContent?key={key}"
                     async with _global_model_semaphore:
                         async with sess.post(
                             url,
                             json=p_load,
-                            timeout=aiohttp.ClientTimeout(total=MODEL_TIMEOUT_SECS),
+                            timeout=aiohttp.ClientTimeout(total=timeout),
                         ) as resp:
                             body_text = await resp.text()
 
@@ -330,12 +356,15 @@ async def _generate_with_gemini(sess, payload, sys_prompt, message, live_context
 # ============================================================
 # GEMINI GENERATE (STREAM)
 # ============================================================
-async def _generate_with_gemini_stream(sess, payload, sys_prompt, message, live_context, deepseek_payload=None):
+async def _generate_with_gemini_stream(sess, payload, sys_prompt, message, live_context,
+                                       deepseek_payload=None, timeout=None):
+    timeout = timeout or MODEL_TIMEOUT_SECS
     if not GEMINI_API_KEYS and not DEEPSEEK_API_KEY:
         yield "[!] API anahtari yuklenmemis."
         return
 
-    # ---- DEEPSEEK STREAM (once dene) ----
+    # ---- DEEPSEEK STREAM (once dene, en ucuz) ----
+    ds_yielded = False
     if DEEPSEEK_API_KEY and deepseek_payload is not None:
         ds_payload = {**deepseek_payload, "stream": True}
         try:
@@ -344,7 +373,7 @@ async def _generate_with_gemini_stream(sess, payload, sys_prompt, message, live_
             async with _global_model_semaphore:
                 async with sess.post(
                     url, json=ds_payload, headers=headers,
-                    timeout=aiohttp.ClientTimeout(total=MODEL_TIMEOUT_SECS),
+                    timeout=aiohttp.ClientTimeout(total=timeout),
                 ) as resp:
                     if resp.status == 200:
                         buffer = ""
@@ -355,7 +384,9 @@ async def _generate_with_gemini_stream(sess, payload, sys_prompt, message, live_
                                 current_line, buffer = buffer.split("\n", 1)
                                 current_line = current_line.strip()
                                 if current_line == "data: [DONE]":
-                                    return
+                                    if ds_yielded:
+                                        return
+                                    break
                                 if not current_line.startswith("data: "):
                                     continue
                                 raw_json = current_line[6:].strip()
@@ -366,15 +397,21 @@ async def _generate_with_gemini_stream(sess, payload, sys_prompt, message, live_
                                     txt = _extract_deepseek_stream_text(parsed)
                                     if txt:
                                         yield txt
+                                        ds_yielded = True
                                 except Exception:
                                     pass
-                        return
+                        if ds_yielded:
+                            return
+                        print("[DEEPSEEK] Bos stream, Gemini'ye geçiliyor.")
                     elif resp.status in (429, 503):
                         print(f"[DEEPSEEK] Stream HTTP {resp.status}, Gemini'ye geçiliyor.")
                     else:
                         print(f"[DEEPSEEK] Stream HTTP {resp.status}, Gemini'ye geçiliyor.")
         except Exception as e:
             print(f"[DEEPSEEK] Stream hata: {e}, Gemini'ye geçiliyor.")
+            # Yarım kalan cevabın üzerine ikinci cevap eklenmesin.
+            if ds_yielded:
+                return
 
     payloads_to_try = [("standard", payload)]
     if "tools" in payload:
@@ -400,13 +437,20 @@ async def _generate_with_gemini_stream(sess, payload, sys_prompt, message, live_
 
     skip_keys = set()
     success = False
+    deadline = asyncio.get_event_loop().time() + GEN_DEADLINE_SECS
 
     for payload_name, p_load in payloads_to_try:
         if success:
             break
+        if asyncio.get_event_loop().time() > deadline:
+            print("[GEMINI] Genel sure siniri asildi (stream), deneme kesiliyor.")
+            break
 
-        max_retries = 3
+        max_retries = 2
         for retry_idx in range(max_retries):
+            if asyncio.get_event_loop().time() > deadline:
+                print("[GEMINI] Genel sure siniri asildi (stream).")
+                break
             key, key_idx = await get_next_gemini_key(skip_indices=skip_keys)
             if not key:
                 print("[GEMINI] Denenebilecek aktif API key kalmadi.")
@@ -416,7 +460,7 @@ async def _generate_with_gemini_stream(sess, payload, sys_prompt, message, live_
                 url = f"{GEMINI_REST_URL_BASE}/{GEMINI_MODEL_NAME}:streamGenerateContent?key={key}&alt=sse"
                 async with _global_model_semaphore:
                     async with sess.post(
-                        url, json=p_load, timeout=aiohttp.ClientTimeout(total=MODEL_TIMEOUT_SECS),
+                        url, json=p_load, timeout=aiohttp.ClientTimeout(total=timeout),
                     ) as resp:
 
                         if resp.status in (429, 503):
@@ -469,14 +513,17 @@ async def _generate_with_gemini_stream(sess, payload, sys_prompt, message, live_
 # ============================================================
 # ANA CEVAP MOTORU (NON-STREAM)
 # ============================================================
-async def gemma_cevap_async(message, conversation, sess, user_name=None, image_data=None, custom_prompt=""):
+async def gemma_cevap_async(message, conversation, sess, user_name=None, image_data=None,
+                            custom_prompt="", is_plus=False):
     if not GEMINI_API_KEYS and not DEEPSEEK_API_KEY:
         return "[!] API anahtari eksik."
 
+    cache_key = None
     if is_cacheable(message) and not image_data and not custom_prompt:
-        cached = resp_cache_get(message)
+        cache_key = make_resp_key(message, conversation, custom_prompt, is_plus)
+        cached = resp_cache_get_key(cache_key)
         if cached:
-            print("[!] Response cache hit!")
+            print("[CACHE] Response cache hit!")
             return cached
 
     live_context = ""
@@ -485,7 +532,7 @@ async def gemma_cevap_async(message, conversation, sess, user_name=None, image_d
     if needed:
         q = opt_query or message
         print(f"[WEB] Arama: '{q}'")
-        live_summary = await fetch_live_data_full(q, sess)
+        live_summary = (await fetch_live_data_full(q, sess) or "")[:1800]
         if live_summary:
             live_context = f"\n\n<WEB_DATA>{live_summary}</WEB_DATA>"
             print(f"[OK] WEB_DATA ({len(live_summary)} chr)")
@@ -493,7 +540,11 @@ async def gemma_cevap_async(message, conversation, sess, user_name=None, image_d
             live_context = "\n\n[NOT: Güncel veriye ulaşılamadı. Sakın kendi eğitim verinden tahmin yapma, kullanıcıya verinin alınamadığını söyle.]"
             print("[!] WEB_DATA alinamadi, Gemini uyarildi.")
 
-    trimmed_history = _trim_history(conversation)
+    trimmed_history = _trim_history(
+        conversation,
+        PLUS_HISTORY_CHARS if is_plus else FREE_HISTORY_CHARS,
+        PLUS_HISTORY_MESSAGES if is_plus else FREE_HISTORY_MESSAGES,
+    )
     contents = []
     for m in trimmed_history:
         contents.append({
@@ -503,10 +554,8 @@ async def gemma_cevap_async(message, conversation, sess, user_name=None, image_d
 
     user_parts = [{"text": f"{message}{live_context}"}]
     if image_data:
-        img = image_data
-        if "," in img:
-            _, img = img.split(",", 1)
-        user_parts.append({"inline_data": {"mime_type": "image/jpeg", "data": img}})
+        mime, img = _split_image(image_data)
+        user_parts.append({"inline_data": {"mime_type": mime, "data": img}})
     contents.append({"role": "user", "parts": user_parts})
 
     sys_prompt = get_system_prompt()
@@ -515,7 +564,8 @@ async def gemma_cevap_async(message, conversation, sess, user_name=None, image_d
 
     normalized_contents = _normalize_contents(contents)
 
-    gen_config = {"temperature": 0.45, "topP": 0.85, "maxOutputTokens": 1000}
+    max_tokens = PLUS_MAX_OUTPUT_TOKENS if is_plus else FREE_MAX_OUTPUT_TOKENS
+    gen_config = {"temperature": 0.45, "topP": 0.85, "maxOutputTokens": max_tokens}
     payload = {
         "contents": normalized_contents,
         "systemInstruction": {"parts": [{"text": sys_prompt}]},
@@ -528,8 +578,8 @@ async def gemma_cevap_async(message, conversation, sess, user_name=None, image_d
 
     result = await _generate_with_gemini(sess, payload, sys_prompt, message, live_context, deepseek_payload)
     if result:
-        if is_cacheable(message) and not image_data and not custom_prompt:
-            resp_cache_set(message, result)
+        if cache_key:
+            resp_cache_set_key(cache_key, result)
         return result
 
     return _build_live_fallback(message, live_summary)
@@ -538,10 +588,22 @@ async def gemma_cevap_async(message, conversation, sess, user_name=None, image_d
 # ============================================================
 # ANA CEVAP MOTORU (STREAM)
 # ============================================================
-async def gemma_cevap_stream(message, conversation, sess, user_name=None, image_data=None, custom_prompt=""):
+async def gemma_cevap_stream(message, conversation, sess, user_name=None, image_data=None,
+                             custom_prompt="", is_plus=False):
     if not GEMINI_API_KEYS and not DEEPSEEK_API_KEY:
         yield "[!] API anahtarı eksik."
         return
+
+    # Cache hit ise API'ye hiç gitmeden anında dön (maliyet tasarrufu).
+    cache_key = None
+    if is_cacheable(message) and not image_data and not custom_prompt:
+        cache_key = make_resp_key(message, conversation, custom_prompt, is_plus)
+        cached = resp_cache_get_key(cache_key)
+        if cached:
+            print("[CACHE] Stream response cache hit!")
+            yield "__STATUS__:Yanıt oluşturuluyor..."
+            yield cached
+            return
 
     live_context = ""
     live_summary = ""
@@ -549,14 +611,18 @@ async def gemma_cevap_stream(message, conversation, sess, user_name=None, image_
     if needed:
         yield "__STATUS__:Araştırılıyor..."
         q = opt_query or message
-        live_summary = await fetch_live_data_full(q, sess)
+        live_summary = (await fetch_live_data_full(q, sess) or "")[:1800]
         if live_summary:
             live_context = f"\n\n<WEB_DATA>{live_summary}</WEB_DATA>"
         else:
             live_context = "\n\n[NOT: Güncel veriye ulaşılamadı. Sakın kendi eğitim verinden tahmin yapma, kullanıcıya verinin alınamadığını söyle.]"
     yield "__STATUS__:Yanıt oluşturuluyor..."
 
-    trimmed_history = _trim_history(conversation)
+    trimmed_history = _trim_history(
+        conversation,
+        PLUS_HISTORY_CHARS if is_plus else FREE_HISTORY_CHARS,
+        PLUS_HISTORY_MESSAGES if is_plus else FREE_HISTORY_MESSAGES,
+    )
     contents = []
     for m in trimmed_history:
         contents.append({
@@ -566,10 +632,8 @@ async def gemma_cevap_stream(message, conversation, sess, user_name=None, image_
 
     user_parts = [{"text": f"{message}{live_context}"}]
     if image_data:
-        img = image_data
-        if "," in img:
-            _, img = img.split(",", 1)
-        user_parts.append({"inline_data": {"mime_type": "image/jpeg", "data": img}})
+        mime, img = _split_image(image_data)
+        user_parts.append({"inline_data": {"mime_type": mime, "data": img}})
     contents.append({"role": "user", "parts": user_parts})
 
     sys_prompt = get_system_prompt()
@@ -578,7 +642,8 @@ async def gemma_cevap_stream(message, conversation, sess, user_name=None, image_
 
     normalized_contents = _normalize_contents(contents)
 
-    gen_config = {"temperature": 0.6, "topP": 0.9, "maxOutputTokens": 1500}
+    max_tokens = PLUS_MAX_OUTPUT_TOKENS if is_plus else FREE_MAX_OUTPUT_TOKENS
+    gen_config = {"temperature": 0.6, "topP": 0.9, "maxOutputTokens": max_tokens}
     payload = {
         "contents": normalized_contents,
         "systemInstruction": {"parts": [{"text": sys_prompt}]},
@@ -590,10 +655,16 @@ async def gemma_cevap_stream(message, conversation, sess, user_name=None, image_
     )
 
     yielded_any = False
+    collected: list[str] = []
     async for chunk in _generate_with_gemini_stream(sess, payload, sys_prompt, message, live_context, deepseek_payload):
         if chunk:
-            yield chunk
             yielded_any = True
+            collected.append(chunk)
+            yield chunk
 
     if not yielded_any:
         yield "[!] Su an yogunluk var, tekrar dener misin?"
+    elif cache_key:
+        text = "".join(collected).strip()
+        if text and not text.startswith("[!"):
+            resp_cache_set_key(cache_key, text)

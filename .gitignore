@@ -23,6 +23,8 @@ last_seen.json
 tokens.json
 shared_chats.json
 night_shift_tasks.json
+plus_users.json
+usage.json
 *.json.tmp
 users/
 kullanicilar/

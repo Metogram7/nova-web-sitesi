@@ -44,13 +44,36 @@ async def run_scrapers(query, names, sess):
     return results
 
 
-def _fallback_raw(items):
-    parts = []
-    for r in items[:4]:
-        s = r.get("snippet", "")
-        if s and s not in parts:
-            parts.append(s)
-    return " | ".join(parts)[:600] if parts else ""
+# Yapisal/kesin veriler her zaman arama motoru metinlerinden once gelmeli.
+# Aksi halde "Dolar arsivi; guncel fiyati..." gibi SEO metinleri listeyi doldurup
+# gercek kur/skor bilgisini 600 karakterlik limite sokmuyordu.
+SOURCE_PRIORITY = [
+    "system_clock", "exchangerate_api", "frankfurter", "tcmb", "alpha_vantage", "bigpara",
+    "coingecko", "yahoo_finance", "yahoo_bist",
+    "mackolik_match", "mackolik_live", "mackolik_table", "flashscore", "apifootball",
+    "kandilli", "weather", "prayer",
+    "gnews", "rss_news", "turkish_news", "newsapi",
+    "ddg_instant", "ddg_abstract", "ddg_topic", "wikipedia_tr", "ddg_html", "bing",
+]
+_PRIORITY_RANK = {name: i for i, name in enumerate(SOURCE_PRIORITY)}
+
+
+def _fallback_raw(items, max_chars=1500):
+    ordered = sorted(items, key=lambda r: _PRIORITY_RANK.get(r.get("src", ""), 999))
+    parts, seen, total = [], set(), 0
+    for r in ordered:
+        s = (r.get("snippet") or "").strip()
+        if not s:
+            continue
+        key = s[:70]
+        if key in seen:
+            continue
+        seen.add(key)
+        parts.append(s)
+        total += len(s) + 3
+        if total >= max_chars:
+            break
+    return " | ".join(parts)[:max_chars] if parts else ""
 
 
 async def fetch_live_data_full(query, sess):
@@ -58,14 +81,18 @@ async def fetch_live_data_full(query, sess):
     if cached:
         return cached
     msg = query.lower()
-    selected = set(DEFAULT_SCRAPERS)
+    # Deterministik + oncelikli sira: set() kullanildiginda siralama her
+    # process'te degisiyordu ve gercek veri bazen kesilip atiliyordu.
+    selected = list(DEFAULT_SCRAPERS)
     for pattern, scrapers in SCRAPER_RULES:
         if re.search(pattern, msg):
-            selected.update(scrapers)
-    print(f"[WEB] '{query}' -> scraper'lar: {sorted(selected)}")
+            for name in scrapers:
+                if name not in selected:
+                    selected.append(name)
+    print(f"[WEB] '{query}' -> scraper'lar: {selected}")
     try:
         results = await asyncio.wait_for(
-            run_scrapers(query, list(selected), sess),
+            run_scrapers(query, selected, sess),
             timeout=LIVE_DATA_TIMEOUT_SECS,
         )
     except asyncio.TimeoutError:
