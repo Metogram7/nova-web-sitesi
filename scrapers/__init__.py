@@ -50,7 +50,7 @@ async def run_scrapers(query, names, sess):
 # gercek kur/skor bilgisini 600 karakterlik limite sokmuyordu.
 SOURCE_PRIORITY = [
     "system_clock", "exchangerate_api", "frankfurter", "tcmb", "alpha_vantage", "bigpara",
-    "coingecko", "yahoo_finance", "yahoo_bist",
+    "coingecko", "coinbase", "kraken", "binance", "yahoo_finance", "yahoo_bist",
     "sporx_table", "mackolik_match", "mackolik_live", "mackolik_table", "flashscore", "apifootball",
     "open_meteo", "open_meteo_daily", "aladhan_api", "kandilli", "weather", "prayer",
     "gnews", "rss_news", "turkish_news", "newsapi",
@@ -61,7 +61,7 @@ _PRIORITY_RANK = {name: i for i, name in enumerate(SOURCE_PRIORITY)}
 # Bu kaynaklar "dogrulanmis tek bir sayi/bilgi" dondurur.
 STRUCTURED_SOURCES = {
     "system_clock", "exchangerate_api", "frankfurter", "tcmb", "alpha_vantage", "bigpara",
-    "coingecko", "yahoo_finance", "yahoo_bist",
+    "coingecko", "coinbase", "kraken", "binance", "yahoo_finance", "yahoo_bist",
     "sporx_table", "mackolik_match", "mackolik_live", "mackolik_table", "flashscore",
     "apifootball", "open_meteo", "open_meteo_daily", "aladhan_api", "kandilli", "weather", "prayer",
 }

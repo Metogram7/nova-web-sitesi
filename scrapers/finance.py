@@ -113,6 +113,80 @@ async def _try_scrape_bigpara(currency, sess):
     return None
 
 
+# CoinGecko id -> borsa sembolu (Coinbase/Kraken/Binance yedekleri icin)
+_CRYPTO_SYMBOLS = {
+    "bitcoin": "BTC", "ethereum": "ETH", "binancecoin": "BNB", "ripple": "XRP",
+    "solana": "SOL", "dogecoin": "DOGE", "cardano": "ADA", "avalanche-2": "AVAX",
+    "tether": "USDT", "shiba-inu": "SHIB", "polkadot": "DOT", "litecoin": "LTC",
+    "chainlink": "LINK",
+}
+
+
+async def _crypto_coinbase(coin_id, sess):
+    """Coinbase spot fiyati (USD + TRY). CoinGecko bloklanirsa devreye girer."""
+    sym = _CRYPTO_SYMBOLS.get(coin_id)
+    if not sym:
+        return None
+    headers = rand_headers({"Accept": "application/json"})
+    prices = {}
+    for cur in ("USD", "TRY"):
+        status, text = await safe_get(
+            sess, f"https://api.coinbase.com/v2/prices/{sym}-{cur}/spot",
+            headers=headers, timeout=8,
+        )
+        if status == 200 and text:
+            try:
+                amount = json.loads(text)["data"]["amount"]
+                prices[cur] = f"{float(amount):.4f}".rstrip("0").rstrip(".")
+            except Exception:
+                pass
+    if not prices:
+        return None
+    usd = prices.get("USD", "?")
+    try_p = prices.get("TRY", "?")
+    return {"snippet": f"{coin_id.title()}: ${usd} USD / {try_p} TRY (Coinbase).", "src": "coinbase"}
+
+
+async def _crypto_kraken(coin_id, sess):
+    """Kraken ticker (USD). Coinbase de duserse son sans."""
+    sym = _CRYPTO_SYMBOLS.get(coin_id)
+    if not sym:
+        return None
+    pair = f"{'XBT' if sym == 'BTC' else sym}USD"
+    status, text = await safe_get(
+        sess, "https://api.kraken.com/0/public/Ticker",
+        params={"pair": pair}, headers=rand_headers({"Accept": "application/json"}), timeout=8,
+    )
+    if status != 200 or not text:
+        return None
+    try:
+        result = json.loads(text).get("result", {})
+        last = next(iter(result.values()))["c"][0]
+        return {"snippet": f"{coin_id.title()}: ${float(last):.2f} USD (Kraken).", "src": "kraken"}
+    except Exception:
+        return None
+
+
+async def _crypto_binance(coin_id, sess):
+    """Binance 24s ticker (USD + degisim)."""
+    sym = _CRYPTO_SYMBOLS.get(coin_id)
+    if not sym:
+        return None
+    status, text = await safe_get(
+        sess, "https://api.binance.com/api/v3/ticker/24hr",
+        params={"symbol": f"{sym}USDT"}, headers=rand_headers({"Accept": "application/json"}), timeout=8,
+    )
+    if status != 200 or not text:
+        return None
+    try:
+        d = json.loads(text)
+        last = float(d["lastPrice"])
+        change = float(d.get("priceChangePercent", 0))
+        return {"snippet": f"{coin_id.title()}: ${last:.2f} USD {change:+.2f}% 24s (Binance).", "src": "binance"}
+    except Exception:
+        return None
+
+
 async def scrape_coingecko(query, sess):
     results = []
     msg = query.lower()
@@ -124,7 +198,14 @@ async def scrape_coingecko(query, sess):
         "shiba": "shiba-inu", "shib": "shiba-inu", "polkadot": "polkadot", "dot": "polkadot",
         "litecoin": "litecoin", "ltc": "litecoin", "chainlink": "chainlink", "link": "chainlink",
     }
-    ids = list({coin_id for kw, coin_id in coin_map.items() if kw in msg})
+    # Kelime siniri kullan: "ada" (cardano) "kadar" icinde eslesip
+    # alakasiz coin dondurmesin.
+    def _has(kw):
+        return re.search(
+            rf"(?<![0-9a-zçğıöşü]){re.escape(kw)}(?![0-9a-zçğıöşü])", msg
+        ) is not None
+
+    ids = list({coin_id for kw, coin_id in coin_map.items() if _has(kw)})
     if not ids:
         return results
     cg_headers = rand_headers({"Accept": "application/json"})
@@ -147,6 +228,18 @@ async def scrape_coingecko(query, sess):
                 results.append({"snippet": f"{coin_id.title()}: ${usd} USD / {try_p} TRY {change_str} 24s.", "src": "coingecko"})
         except Exception:
             pass
+
+    # CoinGecko ucretsiz API datacenter IP'lerinde sik sik 429/block dondurur.
+    # Siralama: Coinbase -> Kraken -> Binance.
+    if not results:
+        for provider in (_crypto_coinbase, _crypto_kraken, _crypto_binance):
+            found = await asyncio.gather(
+                *[provider(cid, sess) for cid in ids[:3]], return_exceptions=True,
+            )
+            results = [r for r in found if isinstance(r, dict) and r.get("snippet")]
+            if results:
+                print(f"[CRYPTO] CoinGecko yok, {provider.__name__} kullanildi.")
+                break
     return results
 
 
