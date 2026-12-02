@@ -17,6 +17,8 @@ SCRAPER_REGISTRY = {
     "bist": finance.scrape_bist,
     "turkish_news": news.scrape_turkish_news_sites,
     "sporx": sports.scrape_sporx_table,
+    "espn": sports.scrape_espn_table,
+    "espn_scores": sports.scrape_espn_scores,
     "mackolik": sports.scrape_mackolik,
     "flashscore": sports.scrape_flashscore,
     "weather": weather.scrape_weather,
@@ -36,12 +38,23 @@ async def run_scrapers(query, names, sess):
     for n in dict.fromkeys(names):
         fn = SCRAPER_REGISTRY.get(n)
         if fn:
-            tasks.append(fn(query, sess))
-    nested = await asyncio.gather(*tasks, return_exceptions=True)
+            tasks.append(asyncio.ensure_future(fn(query, sess)))
+    if not tasks:
+        return []
+    # Onemli: yavas bir scraper tum sonuclari cope attirmasin. Suresi dolan
+    # gorevler iptal edilir, tamamlananlarin sonucu yine de kullanilir.
+    done, pending = await asyncio.wait(tasks, timeout=LIVE_DATA_TIMEOUT_SECS)
+    for task in pending:
+        task.cancel()
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
     results = []
-    for r in nested:
-        if isinstance(r, list):
-            results.extend(r)
+    for task in tasks:
+        if task not in done or task.cancelled() or task.exception() is not None:
+            continue
+        value = task.result()
+        if isinstance(value, list):
+            results.extend(value)
     return results
 
 

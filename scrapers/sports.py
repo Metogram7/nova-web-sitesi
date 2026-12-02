@@ -55,6 +55,15 @@ def _find_team(msg: str) -> str | None:
     return None
 
 
+def _find_team_raw(msg: str) -> str | None:
+    """Kullanicinin yazdigi takim adini Turkce haliyle dondurur."""
+    n = _norm(msg)
+    for team in SPOR_TAKIMLARI:
+        if _norm(team) in n:
+            return team
+    return None
+
+
 def _wants_table(msg: str) -> bool:
     n = _norm(msg)
     return any(w in n for w in ("puan durumu", "puan tablosu", "siralama", "lider", "kacinci"))
@@ -216,6 +225,119 @@ async def scrape_sporx_table(query, sess):
                 results.append({"snippet": f"{label} puan durumu: {row}", "src": "sporx_table"})
                 break
     return results
+
+
+# ------------------------------------------------------------
+# ESPN (JSON API) — puan durumu + mac sonucu
+# Sporx/Mackolik datacenter IP'lerinden bloklanabildigi icin
+# bagimsiz ve hizli yedek kaynak. Anahtar gerekmez.
+# ------------------------------------------------------------
+_SPORX_TO_ESPN = {
+    "ingiltere-premier-lig": ("eng.1", "Premier Lig"),
+    "ispanya-la-liga": ("esp.1", "La Liga"),
+    "italya-serie-a": ("ita.1", "Serie A"),
+    "almanya-bundesliga": ("ger.1", "Bundesliga"),
+    "fransa-ligue-1": ("fra.1", "Ligue 1"),
+    "sampiyonlar-ligi": ("uefa.champions", "Şampiyonlar Ligi"),
+    "turkiye-super-lig": ("tur.1", "Süper Lig"),
+}
+_ESPN_STANDINGS = "https://site.api.espn.com/apis/v2/sports/soccer"
+_ESPN_SITE = "https://site.api.espn.com/apis/site/v2/sports/soccer"
+
+
+async def _espn_json(sess, url):
+    status, text = await safe_get(
+        sess, url, headers=rand_headers({"Accept": "application/json"}), timeout=8,
+    )
+    if status != 200 or not text:
+        return {}
+    try:
+        return json.loads(text)
+    except Exception:
+        return {}
+
+
+def _espn_row(entry: dict) -> str:
+    stats = {s.get("name"): s.get("displayValue", "") for s in entry.get("stats", [])}
+    team = clean_html(entry.get("team", {}).get("displayName", ""))
+    return (
+        f"{stats.get('rank', '')}. {team} | O:{stats.get('gamesPlayed', '')} "
+        f"G:{stats.get('wins', '')} B:{stats.get('ties', '')} M:{stats.get('losses', '')} "
+        f"A:{stats.get('pointsFor', '')} Y:{stats.get('pointsAgainst', '')} "
+        f"Av:{stats.get('pointDifferential', '')} P:{stats.get('points', '')}"
+    )
+
+
+async def scrape_espn_table(query, sess):
+    if not _wants_table(query):
+        return []
+    sporx_slug, _ = detect_league(query)
+    espn_slug, label = _SPORX_TO_ESPN.get(sporx_slug, ("tur.1", "Süper Lig"))
+    data = await _espn_json(sess, f"{_ESPN_STANDINGS}/{espn_slug}/standings")
+    try:
+        entries = data["children"][0]["standings"]["entries"]
+    except Exception:
+        return []
+    rows = [_espn_row(e) for e in entries]
+    if not rows:
+        return []
+    results = [
+        {"snippet": f"{label} puan durumu: {row}", "src": "espn_table"}
+        for row in rows[:6]
+    ]
+    team = _find_team(query)
+    if team:
+        for row in rows:
+            if team in _norm(row):
+                results.append({"snippet": f"{label} puan durumu: {row}", "src": "espn_table"})
+                break
+    return results
+
+
+async def scrape_espn_scores(query, sess):
+    team = _find_team(query)
+    if not team:
+        return []
+    teams_data = await _espn_json(sess, f"{_ESPN_SITE}/tur.1/teams")
+    try:
+        teams = teams_data["sports"][0]["leagues"][0]["teams"]
+    except Exception:
+        return []
+    team_id = None
+    for item in teams:
+        name = _norm(item.get("team", {}).get("displayName", ""))
+        if name == team or team in name or name in team:
+            team_id = item["team"].get("id")
+            break
+    if not team_id:
+        return []
+
+    data = await _espn_json(sess, f"{_ESPN_SITE}/tur.1/teams/{team_id}/schedule")
+    played = []
+    for event in data.get("events", []):
+        comp = (event.get("competitions") or [{}])[0]
+        if not comp.get("status", {}).get("type", {}).get("completed"):
+            continue
+        sides = sorted(
+            comp.get("competitors", []),
+            key=lambda s: 0 if s.get("homeAway") == "home" else 1,
+        )
+        if len(sides) != 2:
+            continue
+        home, away = sides
+        home_name = clean_html(home.get("team", {}).get("displayName", ""))
+        away_name = clean_html(away.get("team", {}).get("displayName", ""))
+        home_score = home.get("score", {}).get("displayValue", "")
+        away_score = away.get("score", {}).get("displayValue", "")
+        played.append((event.get("date", "")[:10], f"{home_name} {home_score}-{away_score} {away_name}"))
+    if not played:
+        return []
+    played.sort()
+    display = _find_team_raw(query) or team.title()
+    return [
+        {"snippet": f"{display} son maç: {line} ({date})", "src": "espn_scores"}
+        for date, line in played[-2:]
+    ]
 
 
 async def scrape_flashscore(query, sess):
