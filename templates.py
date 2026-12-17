@@ -44,7 +44,8 @@ a{{color:#38bdf8}}
 <body>
 <div class="wrap">
 <h1>{t}</h1>
-<div class="meta">Son güncelleme: 17 Aralık 2026 &nbsp;·&nbsp; Nova AI (com.novawebb.app) &nbsp;·&nbsp; <a href="{STORE_URL}">Google Play'de Nova AI</a></div>
+<div class="meta">Son güncelleme: 17 Aralık 2026 &nbsp;·&nbsp; Nova AI (com.novawebb.app) &nbsp;·&nbsp; Uygulama yayımcısı: <b>Metogram7</b> &nbsp;·&nbsp; <a href="{STORE_URL}">Google Play'de Nova AI</a></div>
+<p style="font-size:13px;color:#94a3b8;margin-bottom:18px">Bu sayfa, <b>Nova AI</b> Android uygulaması (<code>com.novawebb.app</code>) tarafından sağlanan resmî hesap silme sayfasıdır. Uygulama yayımcısı: <b>Metogram7</b>.</p>
 {body}
 <div class="footer">Soruların için: <a href="mailto:{mail}">{mail}</a></div>
 </div>
