@@ -44,7 +44,7 @@ a{{color:#38bdf8}}
 <body>
 <div class="wrap">
 <h1>{t}</h1>
-<div class="meta">Son güncelleme: 17 Aralık 2026 &nbsp;·&nbsp; Nova AI (com.novawebb.app)</div>
+<div class="meta">Son güncelleme: 17 Aralık 2026 &nbsp;·&nbsp; Nova AI (com.novawebb.app) &nbsp;·&nbsp; <a href="{STORE_URL}">Google Play'de Nova AI</a></div>
 {body}
 <div class="footer">Soruların için: <a href="mailto:{mail}">{mail}</a></div>
 </div>
@@ -101,6 +101,22 @@ def account_delete_html(contact_email: str) -> str:
 <ul>
 <li><b>Uygulama içi (önerilen):</b> Nova AI'da Profil &rarr; <b>Hesabını ve Verilerini Sil</b> bölümüne giderek tüm verilerini kalıcı olarak silebilirsin.</li>
 <li><b>Web:</b> Uygulamaya erişemiyorsan aşağıdaki formu doldur. Talebin en geç <b>30 gün</b> içinde işlenir ve silme tamamlandığında sana e-posta ile bilgi verilir.</li>
+</ul>
+<h2>Silinen veriler</h2>
+<p>Hesabını sildiğinde şu veriler kalıcı olarak silinir:</p>
+<ul>
+<li><b>Profil verileri:</b> Kullanıcı adı, görünen isim, avatar (emoji/renk) ve profil fotoğrafı.</li>
+<li><b>Hesap verileri:</b> E-posta adresi ve Firebase hesap kaydı (kimlik doğrulama verisi).</li>
+<li><b>Sohbet verileri:</b> Nova AI yazışma geçmişin, sohbet odalarındaki mesajların ve paylaşılan sohbet bağlantıların.</li>
+<li><b>Cihaz ve bildirim verileri:</b> Bildirim token'ı, uygulama içi tercihler ve yerel cihaz kopyaları.</li>
+<li><b>Katılım verileri:</b> Üyesi olduğun sohbet odalarındaki üyelik, varlık (presence) ve yazıyor bilgisi.</li>
+</ul>
+<h2>Saklama süreleri</h2>
+<ul>
+<li><b>Uygulama içi silme:</b> işlem anında başlar, veriler sunucudan ve cihazdan hemen kaldırılır.</li>
+<li><b>Web talebi:</b> talebin alınmasından itibaren en geç <b>30 gün</b> içinde tamamlanır.</li>
+<li><b>Yedekler:</b> sunucu yedeklerinde kalan kopyalar en fazla <b>35 gün</b> içinde otomatik olarak temizlenir.</li>
+<li><b>Yasal saklama:</b> yasal zorunlulukla saklanması gereken hesap veya ödeme kaydı bulunmamaktadır (Google Play satın alma kayıtları Google tarafından tutulur, bizim sunucumuzda barındırılmaz).</li>
 </ul>
 <form onsubmit="return submitReq(event)">
   <label>E-posta adresin</label><br>
