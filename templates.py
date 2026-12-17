@@ -15,6 +15,127 @@ def _intent_url(fallback_url: str) -> str:
     return f"intent://open#Intent;scheme=novawebb;package=com.novawebb.app;S.browser_fallback_url={encoded};end"
 
 
+# ============================================================
+# YASAL SAYFALAR (Gizlilik / Koşullar / Hesap Silme)
+# Play Console politika görevleri için zorunlu sayfalar.
+# ============================================================
+def _legal_page(title: str, body: str, contact_email: str) -> str:
+    t = _esc(title)
+    mail = _esc(contact_email)
+    return f"""<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{t} — Nova AI</title>
+<style>
+*{{box-sizing:border-box;margin:0;padding:0}}
+body{{background:#090e1c;color:#e2e8f0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;line-height:1.7}}
+.wrap{{max-width:760px;margin:0 auto;padding:32px 20px 70px}}
+h1{{font-size:24px;margin-bottom:6px;color:#38bdf8}}
+.meta{{font-size:12px;color:#334155;margin-bottom:24px}}
+h2{{font-size:16px;margin:26px 0 8px;color:#f1f5f9}}
+p,li{{font-size:14px;color:#94a3b8;margin-bottom:8px}}
+ul{{padding-left:20px}}
+a{{color:#38bdf8}}
+.footer{{margin-top:36px;padding-top:16px;border-top:1px solid #1a2744;font-size:13px;color:#475569}}
+</style>
+</head>
+<body>
+<div class="wrap">
+<h1>{t}</h1>
+<div class="meta">Son güncelleme: 17 Aralık 2026 &nbsp;·&nbsp; Nova AI (com.novawebb.app)</div>
+{body}
+<div class="footer">Soruların için: <a href="mailto:{mail}">{mail}</a></div>
+</div>
+</body>
+</html>"""
+
+
+def privacy_html(contact_email: str) -> str:
+    body = """
+<h2>Topladığımız bilgiler</h2>
+<ul>
+<li><b>Profil bilgileri:</b> Kullanıcı adı, görünen isim, avatar (emoji/renk) ve e-posta adresi.</li>
+<li><b>Sohbet verileri:</b> Nova AI ile yazışmaların ve sohbet odalarındaki mesajların (uygulama içinde ya da sunucuda saklanır).</li>
+<li><b>Cihaz verileri:</b> FCM bildirim token'ı, uygulama sürümü ve reklam kimliği (yalnızca reklam gösterimi için).</li>
+<li><b>İzinler:</b> Mikrofon (sesli asistan), kamera (canlı görüşme), bildirim izinleri. Bu izinler yalnızca ilgili özellik kullanılırken istenir.</li>
+</ul>
+<h2>Bilgilerin kullanımı</h2>
+<ul>
+<li>Servisin çalışması, sohbetlerin senkronize edilmesi ve bildirim gönderilmesi.</li>
+<li>Reklam gösterimi (Google AdMob) ve kullanım istatistikleri.</li>
+<li>Güvenlik, kötüye kullanımı önleme ve içerik moderasyonu (şikayetlerin incelenmesi).</li>
+</ul>
+<h2>Üçüncü taraflar</h2>
+<p>Verilerin bir kısmı Firebase (Google), AdMob ve yapay zeka modeli sağlayıcıları tarafından işlenir. Bu tarafların gizlilik politikaları geçerlidir.</p>
+<h2>Veri saklama ve silme</h2>
+<p>Veriler, hesabın aktif olduğu süre boyunca saklanır. Hesabını sildiğinde profil, sohbet ve yedek verilerin kalıcı olarak silinir. Hesabını uygulamadan silemediğinde <a href="/account/delete">hesap silme talebi</a> sayfasından talep oluşturabilirsin.</p>
+<h2>İletişim</h2>
+<p>Gizlilikle ilgili soruların için iletişim adresine yazabilirsin.</p>"""
+    return _legal_page("Gizlilik Politikası", body, contact_email)
+
+
+def terms_html(contact_email: str) -> str:
+    body = """
+<h2>Kabul</h2>
+<p>Nova AI'ı kullanarak bu koşulları kabul etmiş olursun. Kabul etmiyorsan uygulamayı kullanmamalısın.</p>
+<h2>Kullanıcı içeriği</h2>
+<ul>
+<li>Sohbet odalarında paylaştığın içeriklerden sen sorumlusun.</li>
+<li>Yasa dışı, hakaret içeren, taciz eden, müstehcen veya üçüncü tarafların haklarını ihlal eden içerik paylaşmak yasaktır.</li>
+<li>Yapay zeka yanıtlarında rahatsız edici içerik görürsen uygulama içinden bildirebilirsin.</li>
+</ul>
+<h2>Moderasyon</h2>
+<p>Şikayet edilen içerik ve kullanıcılar incelenir; gerekli görülürse içerik kaldırılır, kullanıcı uyarılır veya engellenir.</p>
+<h2>Hesap</h2>
+<p>Hesabını uygulama içinden (Profil &gt; Hesabını Sil) ya da <a href="/account/delete">hesap silme</a> sayfasından silebilirsin. Silme işlemi geri alınamaz.</p>
+<h2>Sorumluluk sınırı</h2>
+<p>Uygulama "olduğu gibi" sunulur. Yapay zeka yanıtları hatalı olabilir; önemli konularda doğrulama yapman önerilir.</p>"""
+    return _legal_page("Kullanım Koşulları", body, contact_email)
+
+
+def account_delete_html(contact_email: str) -> str:
+    body = """
+<h2>Nasıl silebilirim?</h2>
+<ul>
+<li><b>Uygulama içi (önerilen):</b> Nova AI'da Profil &rarr; <b>Hesabını ve Verilerini Sil</b> bölümüne giderek tüm verilerini kalıcı olarak silebilirsin.</li>
+<li><b>Web:</b> Uygulamaya erişemiyorsan aşağıdaki formu doldur. Talebin en geç <b>30 gün</b> içinde işlenir ve silme tamamlandığında sana e-posta ile bilgi verilir.</li>
+</ul>
+<form onsubmit="return submitReq(event)">
+  <label>E-posta adresin</label><br>
+  <input id="email" type="email" required placeholder="ornek@mail.com" style="width:100%;padding:12px;margin:6px 0 14px;border-radius:10px;border:1px solid #1e3a5f;background:#0f172a;color:#e2e8f0"><br>
+  <label>Kullanıcı adın (varsa)</label><br>
+  <input id="handle" type="text" placeholder="@kullanici_adi" style="width:100%;padding:12px;margin:6px 0 18px;border-radius:10px;border:1px solid #1e3a5f;background:#0f172a;color:#e2e8f0"><br>
+  <button type="submit" style="width:100%;padding:14px;border:none;border-radius:12px;background:linear-gradient(135deg,#38bdf8,#0ea5e9);color:#090e1c;font-weight:800;cursor:pointer">Hesabımı Sil</button>
+</form>
+<p id="result" style="margin-top:14px;color:#38bdf8;display:none"></p>
+<script>
+async function submitReq(e){{
+  e.preventDefault();
+  try{{
+    const r = await fetch('/api/account_delete_request', {{
+      method:'POST', headers:{{'Content-Type':'application/json'}},
+      body: JSON.stringify({{email: document.getElementById('email').value, handle: document.getElementById('handle').value}})
+    }});
+    const d = await r.json();
+    const el = document.getElementById('result');
+    el.style.display='block';
+    el.textContent = d.success
+      ? 'Talebin alındı. Silme işlemi en geç 30 gün içinde tamamlanacak.'
+      : 'Hata: ' + (d.error || 'Talep gönderilemedi.');
+    if(d.success) e.target.reset();
+  }}catch(err){{
+    const el = document.getElementById('result');
+    el.style.display='block';
+    el.textContent = 'Bağlantı hatası, tekrar dene.';
+  }}
+  return false;
+}}
+</script>"""
+    return _legal_page("Hesap Silme", body, contact_email)
+
+
 def shared_chat_html(share_id: str, data: dict) -> str:
     title = _esc(data.get("title") or "Nova AI Sohbeti")
     created = _esc((data.get("created_at") or "")[:10])

@@ -17,6 +17,11 @@ SHARED_CHATS_FILE = get_path("shared_chats.json")
 NIGHT_SHIFT_FILE  = get_path("night_shift_tasks.json")
 PLUS_FILE         = get_path("plus_users.json")
 USAGE_FILE        = get_path("usage.json")
+REPORTS_FILE      = get_path("reports.json")
+ACCOUNT_DELETE_FILE = get_path("account_delete_requests.json")
+
+# Play Console / iletişim adresi (gizlilik politikası sayfasında gösterilir)
+CONTACT_EMAIL = os.getenv("CONTACT_EMAIL", "metehanakkaya30@gmail.com").strip()
 
 # Genel yayın adresi (paylaşım linkleri, assetlinks vb.)
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://nova-chat-d50f.onrender.com").rstrip("/")

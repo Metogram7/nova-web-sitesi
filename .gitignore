@@ -25,6 +25,8 @@ shared_chats.json
 night_shift_tasks.json
 plus_users.json
 usage.json
+reports.json
+account_delete_requests.json
 *.json.tmp
 users/
 kullanicilar/

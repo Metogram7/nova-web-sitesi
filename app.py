@@ -2,6 +2,7 @@ import os
 import re
 import json
 import hmac
+import ipaddress
 import time
 import uuid
 import asyncio
@@ -15,6 +16,7 @@ from quart_cors import cors
 
 from config import (
     HISTORY_FILE, LAST_SEEN_FILE, CACHE_FILE, TOKENS_FILE, SHARED_CHATS_FILE,
+    REPORTS_FILE, ACCOUNT_DELETE_FILE, CONTACT_EMAIL,
     GEMINI_API_KEYS, GEMINI_MODEL_NAME, GEMINI_MODELS, DEEPSEEK_API_KEY,
     FALLBACK_PROVIDERS, PUBLIC_BASE_URL, ADMIN_TOKEN,
     MAX_REQUEST_BYTES, SHARE_TTL_DAYS, SHARE_MAX_MESSAGES,
@@ -43,8 +45,11 @@ app = cors(app, allow_origin="*", allow_headers="*", allow_methods="*")
 # GLOBAL DURUM
 # ============================================================
 session: aiohttp.ClientSession | None = None
-GLOBAL_CACHE = {"history": {}, "last_seen": {}, "api_cache": {}, "tokens": []}
-DIRTY_FLAGS = {"history": False, "last_seen": False, "api_cache": False, "tokens": False}
+GLOBAL_CACHE = {"history": {}, "last_seen": {}, "api_cache": {}, "tokens": [],
+                "reports": [], "account_delete_requests": []}
+DIRTY_FLAGS = {"history": False, "last_seen": False, "api_cache": False, "tokens": False,
+               "reports": False, "account_delete_requests": False}
+_LIST_KEYS = ("tokens", "reports", "account_delete_requests")
 SHARED_CHATS: dict[str, dict] = {}
 SHARED_DIRTY = False
 STARTED_AT = time.time()
@@ -116,7 +121,8 @@ def get_path(filename):
 # ============================================================
 async def load_data_to_memory():
     files_map = {"history": HISTORY_FILE, "last_seen": LAST_SEEN_FILE,
-                 "api_cache": CACHE_FILE, "tokens": TOKENS_FILE}
+                 "api_cache": CACHE_FILE, "tokens": TOKENS_FILE,
+                 "reports": REPORTS_FILE, "account_delete_requests": ACCOUNT_DELETE_FILE}
     for key, fn in files_map.items():
         if os.path.exists(fn):
             async with aiofiles.open(fn, mode='r', encoding='utf-8') as f:
@@ -125,9 +131,9 @@ async def load_data_to_memory():
                     try:
                         GLOBAL_CACHE[key] = json.loads(content)
                     except Exception:
-                        GLOBAL_CACHE[key] = [] if key == "tokens" else {}
+                        GLOBAL_CACHE[key] = [] if key in _LIST_KEYS else {}
         else:
-            GLOBAL_CACHE[key] = [] if key == "tokens" else {}
+            GLOBAL_CACHE[key] = [] if key in _LIST_KEYS else {}
 
 
 async def load_shared_chats():
@@ -178,7 +184,8 @@ async def background_save_worker():
 async def save_memory_to_disk(force=False):
     async with _MEM_SAVE_LOCK:
         files_map = {"history": HISTORY_FILE, "last_seen": LAST_SEEN_FILE,
-                     "api_cache": CACHE_FILE, "tokens": TOKENS_FILE}
+                     "api_cache": CACHE_FILE, "tokens": TOKENS_FILE,
+                     "reports": REPORTS_FILE, "account_delete_requests": ACCOUNT_DELETE_FILE}
         for key, fn in files_map.items():
             if DIRTY_FLAGS[key] or force:
                 try:
@@ -221,9 +228,21 @@ def _share_expired(data: dict) -> bool:
 # YARDIMCILAR
 # ============================================================
 def _client_ip() -> str:
+    """Güvenilir istemci IP'si.
+
+    X-Forwarded-For zincirinin EN SOLDAKİ değeri istemci tarafından
+    serbestçe uydurulabilir. Onu kullanmak IP bazlı günlük kotayı ve
+    dakikalık limitleri tamamen bypass edilebilir yapıyordu.
+    Tek proxy'li kurulumlarda (Render) güvenilir değer, zincirin en
+    sağındaki — proxy'nin eklediği — geçerli IP adresidir.
+    """
     fwd = request.headers.get("X-Forwarded-For", "")
-    if fwd:
-        return fwd.split(",")[0].strip() or "unknown"
+    for candidate in reversed([p.strip() for p in fwd.split(",") if p.strip()]):
+        try:
+            ipaddress.ip_address(candidate)
+            return candidate
+        except ValueError:
+            continue
     return request.remote_addr or "unknown"
 
 
@@ -537,9 +556,10 @@ async def chat():
             "night_shift": ns_event,
         }), 200
 
-    except Exception as e:
+    except Exception:
         traceback.print_exc()
-        return jsonify({"response": f"[!] Sunucu hatasi: {str(e)}", "status": "error"}), 500
+        return jsonify({"response": "[!] Sunucu hatası oluştu, tekrar dener misin?",
+                        "status": "error"}), 500
 
 
 @app.route("/api/delete_chat", methods=["POST"])
@@ -706,7 +726,114 @@ async def admin_stats():
             "ns_global_today": limits._STATE["ns_global"],
             "unique_users_today": len(limits._STATE["users"]),
         },
+        "reports": len(GLOBAL_CACHE.get("reports", [])),
+        "account_delete_requests": len(GLOBAL_CACHE.get("account_delete_requests", [])),
     }), 200
+
+
+# ============================================================
+# POLİTİKA UYUMLULUĞU (Play Console)
+# ============================================================
+@app.route("/api/report", methods=["POST"])
+async def report_content():
+    """UGC / AI içerik bildirimi (moderasyon)."""
+    try:
+        data = await request.get_json(silent=True)
+        if not data or not isinstance(data, dict):
+            return jsonify({"success": False, "error": "Geçersiz JSON"}), 400
+        entry = {
+            "id": str(uuid.uuid4())[:12],
+            "type": str(data.get("type", "message"))[:32],      # message | user | ai_response
+            "target": str(data.get("target", ""))[:200],
+            "reporter": str(data.get("reporter", "anon"))[:200],
+            "reason": str(data.get("reason", ""))[:500],
+            "content": str(data.get("content", ""))[:2000],
+            "room": str(data.get("room", ""))[:50],
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "status": "new",
+        }
+        GLOBAL_CACHE["reports"].append(entry)
+        DIRTY_FLAGS["reports"] = True
+        await save_memory_to_disk(force=True)
+        print(f"[REPORT] {entry['type']} -> {entry['target']} by {entry['reporter']}")
+        return jsonify({"success": True, "id": entry["id"]}), 200
+    except Exception as e:
+        traceback.print_exc()
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@app.route("/api/delete_user_data", methods=["POST"])
+async def delete_user_data():
+    """Hesap silme: kullanıcının sunucudaki sohbet geçmişini kaldır."""
+    global SHARED_DIRTY
+    try:
+        data = await request.get_json(silent=True)
+        user_id = str((data or {}).get("userId", ""))
+        if not user_id:
+            return jsonify({"success": False, "error": "userId gerekli"}), 400
+        removed = 0
+        if user_id in GLOBAL_CACHE["history"]:
+            removed = len(GLOBAL_CACHE["history"].pop(user_id, {}))
+            DIRTY_FLAGS["history"] = True
+        # Kullanıcının paylaşılan sohbetleri de kaldır
+        removed_shares = 0
+        for sid, sdata in list(SHARED_CHATS.items()):
+            if sdata.get("user_id") == user_id:
+                SHARED_CHATS.pop(sid, None)
+                removed_shares += 1
+        if removed_shares:
+            SHARED_DIRTY = True
+            await save_shared_chats()
+        await save_memory_to_disk(force=True)
+        print(f"[DELETE_USER] {user_id}: {removed} sohbet, {removed_shares} paylaşım")
+        return jsonify({"success": True, "removed_chats": removed,
+                        "removed_shares": removed_shares}), 200
+    except Exception as e:
+        traceback.print_exc()
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@app.route("/api/account_delete_request", methods=["POST"])
+async def account_delete_request():
+    """Web üzerinden hesap silme talebi (uygulamaya erişemeyen kullanıcı)."""
+    try:
+        data = await request.get_json(silent=True)
+        if not data or not isinstance(data, dict):
+            return jsonify({"success": False, "error": "Geçersiz JSON"}), 400
+        email = str(data.get("email", "")).strip()
+        handle = str(data.get("handle", "")).strip()
+        if "@" not in email or "." not in email.split("@")[-1]:
+            return jsonify({"success": False, "error": "Geçerli bir e-posta gerekli."}), 400
+        entry = {
+            "id": str(uuid.uuid4())[:12],
+            "email": email[:200],
+            "handle": handle[:100],
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "status": "new",
+        }
+        GLOBAL_CACHE["account_delete_requests"].append(entry)
+        DIRTY_FLAGS["account_delete_requests"] = True
+        await save_memory_to_disk(force=True)
+        print(f"[DELETE_REQ] {email} ({handle})")
+        return jsonify({"success": True, "id": entry["id"]}), 200
+    except Exception as e:
+        traceback.print_exc()
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@app.route("/privacy", methods=["GET"])
+async def privacy_policy():
+    return Response(templates.privacy_html(CONTACT_EMAIL), mimetype="text/html")
+
+
+@app.route("/terms", methods=["GET"])
+async def terms_of_use():
+    return Response(templates.terms_html(CONTACT_EMAIL), mimetype="text/html")
+
+
+@app.route("/account/delete", methods=["GET"])
+async def account_delete_page():
+    return Response(templates.account_delete_html(CONTACT_EMAIL), mimetype="text/html")
 
 
 # ============================================================
@@ -769,7 +896,7 @@ async def ws_chat_handler():
         except Exception as e:
             print(f"[WS-ERR]: {e}")
             try:
-                await websocket.send(f"[!] Hata olustu: {str(e)}")
+                await websocket.send("[!] Hata olustu, tekrar dener misin?")
                 await websocket.send("[END]")
             except Exception:
                 pass
